@@ -1,0 +1,12 @@
+{
+  "version": "0.8.3",
+  "title": "LOL Stats 0.8.3 测试版（已开源）",
+  "message": "0.8.3 测试版已发布，继续用于功能验证。项目源码现已在 GitHub 开放：https://github.com/cridyy/lol-stats 。下载密码：djvm",
+  "downloadUrl": "https://crescendum.lanzout.com/b00rp145sh",
+  "notes": [
+    "本地战绩主数据库容量上限为 1 GB，接近上限时自动清理最旧缓存，优先保留近期战绩",
+    "已有超限数据库会自动清理并回收空间，减少长期使用带来的磁盘占用",
+    "项目源码现已开源，GitHub：https://github.com/cridyy/lol-stats",
+    "如果遇到 bug，请在反馈帖子中留言"
+  ]
+}
