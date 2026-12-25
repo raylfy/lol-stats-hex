@@ -1,3 +1,4 @@
+import { heroRoleOverridesVersion } from "./heroRoleOverrides"
 import { analyzePlayerRole, type PlayerRole, type RatingContext } from "./roleClassifier"
 import type { RecentGame } from "./types"
 
@@ -163,9 +164,15 @@ export function calculateFunStats(
       outputRoles.has(entry.role) &&
       matchesGoldRange(entry.game.goldEarned, normalizedPenetrationGoldRange),
   )
-  const outputWithPenetration = highEconomyOutput.filter((entry) =>
-    hasPercentPenetration(entry.game, context),
-  )
+  const outputWithPenetration: typeof highEconomyOutput = []
+  const outputWithoutPenetration: typeof highEconomyOutput = []
+  for (const entry of highEconomyOutput) {
+    if (hasPercentPenetration(entry.game, context)) {
+      outputWithPenetration.push(entry)
+    } else {
+      outputWithoutPenetration.push(entry)
+    }
+  }
 
   return {
     generatedAt: Date.now(),
@@ -180,10 +187,7 @@ export function calculateFunStats(
       goldRange: normalizedPenetrationGoldRange,
       eligibleGames: highEconomyOutput.length,
       withItem: classifiedBucket(outputWithPenetration, highEconomyOutput.length),
-      withoutItem: classifiedBucket(
-        highEconomyOutput.filter((entry) => !outputWithPenetration.includes(entry)),
-        highEconomyOutput.length,
-      ),
+      withoutItem: classifiedBucket(outputWithoutPenetration, highEconomyOutput.length),
     },
     leaders: {
       gold: bucket(games.filter((game) => game.teamGoldLeader), games.length),
@@ -214,16 +218,21 @@ export function calculatePenetrationStats(
     const role = analyzePlayerRole(game, context).role
     return outputRoles.has(role) && matchesGoldRange(game.goldEarned, normalizedRange)
   })
-  const withItem = eligible.filter((game) => hasPercentPenetration(game, context))
+  const withItem: RecentGame[] = []
+  const withoutItem: RecentGame[] = []
+  for (const game of eligible) {
+    if (hasPercentPenetration(game, context)) {
+      withItem.push(game)
+    } else {
+      withoutItem.push(game)
+    }
+  }
 
   return {
     goldRange: normalizedRange,
     eligibleGames: eligible.length,
     withItem: bucket(withItem, eligible.length),
-    withoutItem: bucket(
-      eligible.filter((game) => !withItem.includes(game)),
-      eligible.length,
-    ),
+    withoutItem: bucket(withoutItem, eligible.length),
   }
 }
 
@@ -306,7 +315,7 @@ export function funStatsCacheKey(
       game.itemIds.join("."),
     ].join(":"))
     .join("|")
-  return `${FUN_STATS_CACHE_VERSION}:${hashText(`${sgpServerId}:${owner}`)}:${games.length}:${hashText(sample)}`
+  return `${FUN_STATS_CACHE_VERSION}:r${heroRoleOverridesVersion.value}:${hashText(`${sgpServerId}:${owner}`)}:${games.length}:${hashText(sample)}`
 }
 
 export function loadCachedFunStats(key: string) {
@@ -321,7 +330,11 @@ export function persistFunStats(key: string, result: FunStatsResult) {
     .sort((left, right) => right[1].updatedAt - left[1].updatedAt)
     .slice(0, FUN_STATS_CACHE_LIMIT)
   store.entries = Object.fromEntries(retained)
-  localStorage.setItem(FUN_STATS_STORAGE_KEY, JSON.stringify(store))
+  try {
+    localStorage.setItem(FUN_STATS_STORAGE_KEY, JSON.stringify(store))
+  } catch {
+    // 忽略配额不足或隐私模式存储错误
+  }
 }
 
 function classifiedBucket(
@@ -345,9 +358,10 @@ function bucket(
     winRate: ratio(wins, games.length),
   }
   if (includeEconomyDelta) {
-    result.averageEconomyDelta = average(
-      games.map((game) => (ratio(game.goldEarned, game.teamGoldEarned) - 0.2) * 5),
-    )
+    const validDeltas = games
+      .filter((game) => game.teamGoldEarned > 0)
+      .map((game) => (ratio(game.goldEarned, game.teamGoldEarned) - 0.2) * 5)
+    result.averageEconomyDelta = average(validDeltas)
   }
   return result
 }
@@ -383,8 +397,15 @@ function calculateEquipmentStatsFromClassified(
     (!normalizedFilter.championId || game.championId === normalizedFilter.championId) &&
     matchesGoldRange(game.goldEarned, normalizedFilter),
   )
-  const withItem = eligible.filter(({ game }) => game.itemIds.includes(normalizedFilter.itemId))
-  const withoutItem = eligible.filter((entry) => !withItem.includes(entry))
+  const withItem: typeof eligible = []
+  const withoutItem: typeof eligible = []
+  for (const entry of eligible) {
+    if (entry.game.itemIds.includes(normalizedFilter.itemId)) {
+      withItem.push(entry)
+    } else {
+      withoutItem.push(entry)
+    }
+  }
 
   return {
     filter: normalizedFilter,

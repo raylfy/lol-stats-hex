@@ -49,7 +49,9 @@ export const offMetaPlugin: StatsPluginDefinition = {
     }
 
     for (const g of ctx.games) {
-      const parts = g.matchParticipants || []
+      const parts = g.matchParticipants?.length
+        ? g.matchParticipants
+        : [{ ...g, participantId: 0, puuid: ctx.ownerPuuid, gameName: "", tagLine: "", summonerName: ctx.ownerLabel, isOwner: true }]
       for (const p of parts) {
         const res = classifyOffMeta(
           p.championId,

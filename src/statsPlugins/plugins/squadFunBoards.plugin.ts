@@ -24,7 +24,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
       return entries[0] ? Number(entries[0][0]) : undefined
     }
     const memberHeroMap = new Map<string, number | undefined>(
-      list.map((m) => [m.name, favHeroOf(m.mid)]),
+      list.map((m) => [m.mid, favHeroOf(m.mid)]),
     )
     const pctBar = (val: number, max: number) =>
       max > 0 ? Math.max(10, Math.min(100, Math.round((val / max) * 100))) : 0
@@ -58,7 +58,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
         rows: leechSorted.map((m, idx) => ({
           rank: idx + 1,
           name: m.name,
-          championId: m.leechMatches[0]?.championId || memberHeroMap.get(m.name),
+          championId: m.leechHero || memberHeroMap.get(m.mid),
           value: `${m.leechCount} 局`,
           sub: `躺赢率 ${pct(m.leechRate, 0)} (${m.dmgWinGames}局输出胜)`,
           barPct: pctBar(m.leechCount, maxLeech),
@@ -81,7 +81,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
         rows: list.map((m, idx) => ({
           rank: idx + 1,
           name: m.name,
-          championId: memberHeroMap.get(m.name),
+          championId: memberHeroMap.get(m.mid),
           itemId: m.favBoot?.id,
           value: m.favBoot ? itemNameOf(m.favBoot.id, ctx.itemMap) || `鞋#${m.favBoot.id}` : "基本不穿鞋",
           sub: m.favBoot ? `${m.favBoot.count}局(${pct(m.favBoot.rate, 0)})` : undefined,
@@ -97,7 +97,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.noBootMatches[0]?.championId || memberHeroMap.get(m.name),
+            championId: m.noBootHero || memberHeroMap.get(m.mid),
             value: `光脚 ${pct(m.noBootRate, 0)}`,
             sub: `${m.noBootGames}/${m.games}局`,
             barPct: pctBar(m.noBootRate, maxNoBoot),
@@ -116,7 +116,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.maxLifeHero || memberHeroMap.get(m.name),
+            championId: m.maxLifeHero || memberHeroMap.get(m.mid),
             value: `场均 ${fmtDuration(Math.round(m.avgLife))}`,
             sub: `最高${fmtDuration(m.maxLife)}${m.maxLifeHero ? ` · ${championName(ctx.champions, m.maxLifeHero)}` : ""}`,
             barPct: pctBar(m.avgLife, maxAvgLife),
@@ -133,7 +133,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.godlikeMatches[0]?.championId || memberHeroMap.get(m.name),
+            championId: m.godlikeHero || memberHeroMap.get(m.mid),
             value: `${m.godlikeGames} 局`,
             barPct: pctBar(m.godlikeGames, maxGodlike),
             action: m.godlikeMatches.length
@@ -150,7 +150,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.pentaMatches[0]?.championId || memberHeroMap.get(m.name),
+            championId: m.pentaHero || memberHeroMap.get(m.mid),
             value: `${m.pentas} 次`,
             barPct: pctBar(m.pentas, maxPenta),
             action: m.pentaMatches.length
@@ -167,7 +167,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.maxKillsMatch?.championId || memberHeroMap.get(m.name),
+            championId: m.maxKillsHero || memberHeroMap.get(m.mid),
             value: `场均 ${m.avgKills.toFixed(1)} 杀`,
             sub: `最高${m.maxKills}杀`,
             barPct: pctBar(m.avgKills, maxAvgKills),
@@ -183,7 +183,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.bdmgMaxMatch?.championId || memberHeroMap.get(m.name),
+            championId: m.bdmgMaxHero || memberHeroMap.get(m.mid),
             value: Math.round(m.avgBdmg).toLocaleString(),
             sub: `最高${m.bdmgMax.toLocaleString()}`,
             barPct: pctBar(m.avgBdmg, maxAvgBdmg),
@@ -199,7 +199,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.maxAssistMatch?.championId || memberHeroMap.get(m.name),
+            championId: m.maxAssistHero || memberHeroMap.get(m.mid),
             value: `场均 ${m.avgAssists.toFixed(1)}`,
             sub: `共${m.assists}`,
             barPct: pctBar(m.avgAssists, maxAvgAssists),
@@ -215,7 +215,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.execMatches[0]?.championId || memberHeroMap.get(m.name),
+            championId: m.execHero || memberHeroMap.get(m.mid),
             value: `${m.execs} 次`,
             barPct: pctBar(m.execs, maxExecs),
             action: m.execMatches.length
@@ -233,7 +233,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.maxDeadMatch?.championId || memberHeroMap.get(m.name),
+            championId: m.maxDeadHero || memberHeroMap.get(m.mid),
             value: fmtDuration(Math.round(m.avgDead)),
             sub: `累计 ${(m.deadSum / 3600).toFixed(1)} 小时`,
             barPct: pctBar(m.avgDead, maxAvgDead),
@@ -249,7 +249,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.goldMaxMatch?.championId || memberHeroMap.get(m.name),
+            championId: m.goldMaxHero || memberHeroMap.get(m.mid),
             value: Math.round(m.avgGold).toLocaleString(),
             sub: `最高${m.goldMax.toLocaleString()}`,
             barPct: pctBar(m.avgGold, maxAvgGold),
@@ -266,7 +266,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: memberHeroMap.get(m.name),
+            championId: memberHeroMap.get(m.mid),
             value: `剩 ${Math.round(m.avgUnspent)} 金`,
             sub: `花掉${pct(m.spendRate, 1)}`,
             barPct: Math.max(12, Math.round(m.spendRate * 100)),
@@ -282,7 +282,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.maxPingMatch?.championId || memberHeroMap.get(m.name),
+            championId: m.maxPingHero || memberHeroMap.get(m.mid),
             value: `场均 ${m.avgPings.toFixed(1)}`,
             sub: `问号${m.qpings}次`,
             barPct: pctBar(m.avgPings, maxAvgPings),
@@ -298,7 +298,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.sdhpMatches[0]?.championId || memberHeroMap.get(m.name),
+            championId: m.sdhpHero || memberHeroMap.get(m.mid),
             value: `${m.sdhp} 次`,
             barPct: pctBar(m.sdhp, maxSdhp),
             action: m.sdhpMatches.length
@@ -315,7 +315,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: memberHeroMap.get(m.name),
+            championId: memberHeroMap.get(m.mid),
             value: `场均 ${m.avgShit.toFixed(1)}`,
             sub: `共${m.shit.toLocaleString()}发`,
             barPct: pctBar(m.avgShit, maxAvgShit),
@@ -331,7 +331,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: memberHeroMap.get(m.name),
+            championId: memberHeroMap.get(m.mid),
             value: `场均 ${m.avgSdog.toFixed(1)}`,
             sub: `共${m.sdog.toLocaleString()}次(${m.sdogN}局)`,
             barPct: pctBar(m.avgSdog, maxAvgSdog),
@@ -348,7 +348,7 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
           .map((m, idx) => ({
             rank: idx + 1,
             name: m.name,
-            championId: m.maxCastMatch?.championId || memberHeroMap.get(m.name),
+            championId: m.maxCastHero || memberHeroMap.get(m.mid),
             value: `场均 ${Math.round(m.avgCasts)} 次`,
             sub: `累计${(m.casts / 10000).toFixed(1)}万 · 最高${m.maxCast}`,
             barPct: pctBar(m.avgCasts, maxAvgCasts),
@@ -364,16 +364,20 @@ export const squadFunBoardsPlugin: StatsPluginDefinition = {
     const blueWr = blueMs.length ? blueW / blueMs.length : 0
     const redWr = redMs.length ? redW / redMs.length : 0
     const sideJoke =
-      Math.abs(blueWr - redWr) < 0.015
-        ? "蓝红两头一样能打，你根本不挑视角，纯纯实力说话。"
-        : blueWr > redWr
-          ? `蓝色方胜率比红色方高出 ${((blueWr - redWr) * 100).toFixed(1)}%，果然往上走位拉扯更顺手！`
-          : `反常识！你红色方居然比蓝色方高 ${((redWr - blueWr) * 100).toFixed(1)}%，天生反手战神。`
+      !blueMs.length || !redMs.length
+        ? "当前筛选范围内仅有一侧阵营样本，暂不做蓝红方胜率差对比。"
+        : Math.abs(blueWr - redWr) < 0.015
+          ? "蓝红两头一样能打，你根本不挑视角，纯纯实力说话。"
+          : blueWr > redWr
+            ? `蓝色方胜率比红色方高出 ${((blueWr - redWr) * 100).toFixed(1)}%，果然往上走位拉扯更顺手！`
+            : `反常识！你红色方居然比蓝色方高 ${((redWr - blueWr) * 100).toFixed(1)}%，天生反手战神。`
 
     return {
       kicker: "车队趣味大赏 · 8 项整活排行",
       headline: "鞋柜、耐活王、七宗最、华尔街与操作怪全记录",
-      subtitle: "车队成员严格按你手动输入的开黑好友统计；点击单局纪录直接打开详细战绩",
+      subtitle: sq.scopedToParty
+        ? "车队成员与你均按同车开黑局公平统计；点击单局纪录直接打开详细战绩"
+        : "未命中手动开黑好友，当前展示你个人全部对局纪录；点击单局纪录直接打开详细战绩",
       blocks: [
         {
           type: "sideVs",

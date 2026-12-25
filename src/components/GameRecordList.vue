@@ -310,7 +310,10 @@ async function copyMatchAnalysisImage() {
   }
 }
 
+let matchDetailRequestToken = 0
+
 function closeMatchDetail() {
+  matchDetailRequestToken += 1
   detailOpen.value = false
   detailLoading.value = false
   detailError.value = ""
@@ -330,6 +333,7 @@ async function openMatchDetail(game: RecentGame) {
     return
   }
 
+  const requestToken = ++matchDetailRequestToken
   selectedGame.value = game
   detailOpen.value = true
   detailLoading.value = true
@@ -337,11 +341,16 @@ async function openMatchDetail(game: RecentGame) {
   matchDetail.value = null
 
   try {
-    matchDetail.value = await loadMatchDetail(game.gameId, props.sgpServerId)
+    const detail = await loadMatchDetail(game.gameId, props.sgpServerId)
+    if (requestToken !== matchDetailRequestToken) return
+    matchDetail.value = detail
   } catch (error) {
+    if (requestToken !== matchDetailRequestToken) return
     detailError.value = errorMessage(error)
   } finally {
-    detailLoading.value = false
+    if (requestToken === matchDetailRequestToken) {
+      detailLoading.value = false
+    }
   }
 }
 </script>
@@ -395,8 +404,8 @@ async function openMatchDetail(game: RecentGame) {
       <div class="build-cell">
         <div class="item-grid">
           <AssetIcon
-            v-for="itemId in game.itemIds"
-            :key="itemId"
+            v-for="(itemId, idx) in game.itemIds"
+            :key="`${itemId}-${idx}`"
             :path="itemMap[itemId]?.iconPath"
             :label="itemMap[itemId]?.name"
             :fallback="String(itemId)"
@@ -407,8 +416,8 @@ async function openMatchDetail(game: RecentGame) {
 
       <div class="rune-grid text-grid" v-if="game.augmentIds.length">
         <span
-          v-for="augmentId in game.augmentIds"
-          :key="augmentId"
+          v-for="(augmentId, idx) in game.augmentIds"
+          :key="`${augmentId}-${idx}`"
           :class="['augment-tag', augmentRarityClass(augmentId)]"
           :title="augmentTitle(augmentId)"
         >
@@ -570,8 +579,8 @@ async function openMatchDetail(game: RecentGame) {
                 <div class="build-cell">
                   <div class="item-grid">
                     <AssetIcon
-                      v-for="itemId in player.itemIds"
-                      :key="itemId"
+                      v-for="(itemId, idx) in player.itemIds"
+                      :key="`${itemId}-${idx}`"
                       :path="itemMap[itemId]?.iconPath"
                       :label="itemMap[itemId]?.name"
                       :fallback="String(itemId)"
@@ -582,8 +591,8 @@ async function openMatchDetail(game: RecentGame) {
 
                 <div class="rune-grid text-grid" v-if="player.augmentIds.length">
                   <span
-                    v-for="augmentId in player.augmentIds.slice(0, 4)"
-                    :key="augmentId"
+                    v-for="(augmentId, idx) in player.augmentIds.slice(0, 4)"
+                    :key="`${augmentId}-${idx}`"
                     :class="['augment-tag', augmentRarityClass(augmentId)]"
                     :title="augmentTitle(augmentId)"
                   >

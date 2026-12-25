@@ -51,11 +51,23 @@ function handleBarClick(bar: HistogramBar) {
     </div>
 
     <div v-else class="hist-wrap">
-      <div class="hist-chart">
+      <div class="hist-vals">
+        <div
+          v-for="bar in props.bars"
+          :key="`val-${bar.key}`"
+          class="hist-val"
+          :class="{ clickable: Boolean(bar.action) }"
+          @click="handleBarClick(bar)"
+        >
+          {{ bar.displayValue }}
+        </div>
+      </div>
+
+      <div class="hist-plot">
         <div
           v-if="props.referenceLinePct != null"
           class="hist-ref-line"
-          :style="{ bottom: `${props.referenceLinePct}%` }"
+          :style="{ bottom: `${Math.max(0, Math.min(100, props.referenceLinePct))}%` }"
         >
           <span v-if="props.referenceLabel" class="hist-ref-tag">{{ props.referenceLabel }}</span>
         </div>
@@ -68,7 +80,6 @@ function handleBarClick(bar: HistogramBar) {
           :title="bar.subLabel ? `${bar.label} · ${bar.displayValue} (${bar.subLabel})` : `${bar.label} · ${bar.displayValue}`"
           @click="handleBarClick(bar)"
         >
-          <div class="hist-val">{{ bar.displayValue }}</div>
           <div class="hist-bar-slot">
             <div
               class="hist-bar"
@@ -134,13 +145,18 @@ function handleBarClick(bar: HistogramBar) {
   background: #f8fafc;
 }
 
-.hist-chart {
+.hist-vals {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.hist-plot {
   position: relative;
   display: flex;
   align-items: flex-end;
   gap: 8px;
-  height: 152px;
-  padding-top: 20px;
+  height: 126px;
   border-bottom: 1px solid #d5dde8;
 }
 
@@ -173,10 +189,10 @@ function handleBarClick(bar: HistogramBar) {
   flex-direction: column;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
   z-index: 2;
 }
 
+.hist-val.clickable,
 .hist-col.clickable,
 .hist-axis-cell.clickable {
   cursor: pointer;
@@ -188,6 +204,9 @@ function handleBarClick(bar: HistogramBar) {
 }
 
 .hist-val {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
   font-size: 11px;
   font-weight: 800;
   color: #263238;

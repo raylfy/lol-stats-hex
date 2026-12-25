@@ -68,7 +68,7 @@ import SkinStudioPanel from "./components/SkinStudioPanel.vue"
 import ToastStack from "./components/ToastStack.vue"
 import ToolsPanel from "./components/ToolsPanel.vue"
 import WindowTitlebar from "./components/WindowTitlebar.vue"
-import { activeSkinId, initAppearanceRuntime, selectSkin } from "./skins/skinEngine"
+import { activeSkin, activeSkinId, initAppearanceRuntime, selectSkin } from "./skins/skinEngine"
 import { notifyKey, type AppToast, type ToastPayload } from "./notifications"
 import {
   exportDiagnosticLogs,
@@ -388,6 +388,13 @@ let gameflowWatchTimer: number | null = null
 let currentRecentAutoRefreshTimers: number[] = []
 let currentRecentAutoRefreshGeneration = 0
 let currentRecentRequestGeneration = 0
+let currentStatsRequestGeneration = 0
+let currentRankedRequestGeneration = 0
+let searchRecentRequestGeneration = 0
+let searchStatsRequestGeneration = 0
+let activeCurrentStatsRequestId = ""
+let activeSearchStatsRequestId = ""
+let appUnmounted = false
 let gameflowCheckInFlight = false
 let chatStatusLockTimer: number | null = null
 let chatStatusLockDebounceTimer: number | null = null
@@ -500,12 +507,13 @@ async function restoreDrillTabScroll(id = activeDrillTabId.value) {
 }
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string) {
-  return Promise.race<T>([
-    promise,
-    new Promise<T>((_, reject) => {
-      window.setTimeout(() => reject(new Error(message)), timeoutMs)
-    }),
-  ])
+  let timer = 0
+  const timeoutPromise = new Promise<T>((_, reject) => {
+    timer = window.setTimeout(() => reject(new Error(message)), timeoutMs)
+  })
+  return Promise.race<T>([promise, timeoutPromise]).finally(() => {
+    window.clearTimeout(timer)
+  })
 }
 
 function clampInteger(value: unknown, fallback: number, min: number, max: number) {
@@ -1646,6 +1654,14 @@ async function ensureClientReady(options: { allowOffline?: boolean } = {}) {
 
 async function openOfflineArchiveProfile(profile: LocalProfileSummary) {
   const requestGeneration = ++currentRecentRequestGeneration
+  currentStatsRequestGeneration += 1
+  currentRankedRequestGeneration += 1
+  if (activeCurrentStatsRequestId) {
+    void cancelStatsLoad(activeCurrentStatsRequestId).catch(() => {})
+    activeCurrentStatsRequestId = ""
+  }
+  currentStatsLoading.value = false
+  currentRankedLoading.value = false
   try {
     await ensureClientReady({ allowOffline: true })
     const recent = await loadLocalArchiveStats(
@@ -1674,7 +1690,9 @@ async function openOfflineArchiveProfile(profile: LocalProfileSummary) {
       message: `${riotId(profile.summoner)} · 共 ${full.depthLoaded} 局有效对局`,
     })
   } catch (error) {
-    notifyError("离线存档读取失败", error)
+    if (requestGeneration === currentRecentRequestGeneration) {
+      notifyError("离线存档读取失败", error)
+    }
   }
 }
 
@@ -1682,6 +1700,15 @@ async function exitOfflineArchiveProfile() {
   if (!activeOfflineProfile.value) return
   activeOfflineProfile.value = null
   currentRecentRequestGeneration += 1
+  currentStatsRequestGeneration += 1
+  currentRankedRequestGeneration += 1
+  if (activeCurrentStatsRequestId) {
+    void cancelStatsLoad(activeCurrentStatsRequestId).catch(() => {})
+    activeCurrentStatsRequestId = ""
+  }
+  currentRecentLoading.value = false
+  currentStatsLoading.value = false
+  currentRankedLoading.value = false
   currentRecentDepth.value = RECENT_PAGE_SIZE
   currentRecentStats.value = null
   currentFullStats.value = null
@@ -1884,16 +1911,26 @@ async function loadCurrentRecent(
 }
 
 function buildCurrentRecentStatsSignature(stats: PlayerStatsResponse) {
-  return JSON.stringify({
-    depthLoaded: stats.depthLoaded,
-    depthRequested: stats.depthRequested,
-    summary: stats.summary,
-    recentGames: stats.recentGames,
-  })
+  const gamesSig = stats.recentGames.map(currentRecentGameSignature).join("|")
+  return `${stats.summoner.puuid}:${stats.depthLoaded}:${stats.depthRequested}:${stats.summary.games}:${stats.summary.wins}:${gamesSig}`
 }
 
 function currentRecentGameSignature(game: RecentGame) {
-  return JSON.stringify(game)
+  return [
+    game.gameId,
+    game.gameCreation,
+    game.gameDuration,
+    game.championId,
+    Number(game.win),
+    game.kills,
+    game.deaths,
+    game.assists,
+    game.damageToChampions,
+    game.goldEarned,
+    game.itemIds.join("."),
+    game.augmentIds.join("."),
+    (game.premadeTeammatePuuids || []).length,
+  ].join(":")
 }
 
 function mergeCurrentRecentStats(
@@ -1945,29 +1982,42 @@ async function loadCurrentRecentMore() {
 }
 
 async function loadCurrentRanked() {
-  if (currentRankedStats.value || currentRankedLoading.value) return
+  if (currentRankedStats.value || currentRankedLoading.value || activeOfflineProfile.value) return
+  const generation = ++currentRankedRequestGeneration
   currentRankedLoading.value = true
   try {
     await ensureClientReady()
-    currentRankedStats.value = await loadCurrentRankedStats()
+    const ranked = await loadCurrentRankedStats()
+    if (generation !== currentRankedRequestGeneration || activeOfflineProfile.value) return
+    currentRankedStats.value = ranked
   } catch (error) {
-    notifyError("段位读取失败", error)
+    if (generation === currentRankedRequestGeneration && !activeOfflineProfile.value) {
+      notifyError("段位读取失败", error)
+    }
   } finally {
-    currentRankedLoading.value = false
+    if (generation === currentRankedRequestGeneration) {
+      currentRankedLoading.value = false
+    }
   }
 }
 
 async function loadCurrentStats(forceRefresh = false) {
   if (currentFullStats.value && !forceRefresh) return
-  if (currentStatsLoading.value) return
+  if (activeCurrentStatsRequestId) {
+    void cancelStatsLoad(activeCurrentStatsRequestId).catch(() => {})
+    activeCurrentStatsRequestId = ""
+  }
+  const generation = ++currentStatsRequestGeneration
   if (forceRefresh) refreshGameTitleSelection()
   const requestId = createRequestId("current-stats")
+  activeCurrentStatsRequestId = requestId
   const startedAt = Date.now()
   currentStatsLoading.value = true
   currentError.value = ""
   beginProgress(requestId, currentStatsDepth.value)
   try {
     await ensureClientReady({ allowOffline: true })
+    if (generation !== currentStatsRequestGeneration) return
     if (activeOfflineProfile.value) {
       const target = activeOfflineProfile.value
       const stats = await loadLocalArchiveStats(
@@ -1975,21 +2025,30 @@ async function loadCurrentStats(forceRefresh = false) {
         currentStatsDepth.value,
         target.sgpServerId,
       )
-      if (!progressOverlay.value.cancelled) currentFullStats.value = stats
+      if (generation === currentStatsRequestGeneration && !progressOverlay.value.cancelled) {
+        currentFullStats.value = stats
+      }
       return
     }
     if (status.value?.connected) void loadCurrentRanked()
     const stats = await loadSelfStatsWithProgress(currentStatsDepth.value, requestId, forceRefresh)
-    if (!progressOverlay.value.cancelled) currentFullStats.value = stats
+    if (generation === currentStatsRequestGeneration && !progressOverlay.value.cancelled) {
+      currentFullStats.value = stats
+    }
   } catch (error) {
-    if (!progressOverlay.value.cancelled) {
+    if (generation === currentStatsRequestGeneration && !progressOverlay.value.cancelled) {
       currentError.value = errorMessage(error)
       notifyError("数据统计读取失败", error)
     }
   } finally {
-    if (!progressOverlay.value.cancelled) await keepProgressVisible(startedAt)
+    if (generation === currentStatsRequestGeneration && !progressOverlay.value.cancelled) {
+      await keepProgressVisible(startedAt)
+    }
     endProgress(requestId)
-    currentStatsLoading.value = false
+    if (activeCurrentStatsRequestId === requestId) activeCurrentStatsRequestId = ""
+    if (generation === currentStatsRequestGeneration) {
+      currentStatsLoading.value = false
+    }
   }
 }
 
@@ -2026,11 +2085,24 @@ function isAllSearchServer(sgpServerId: string) {
   return sgpServerId === ALL_SEARCH_SERVER_ID
 }
 
+function resetSearchInFlightRequests() {
+  searchRecentRequestGeneration += 1
+  searchStatsRequestGeneration += 1
+  if (activeSearchStatsRequestId) {
+    void cancelStatsLoad(activeSearchStatsRequestId).catch(() => {})
+    endProgress(activeSearchStatsRequestId)
+    activeSearchStatsRequestId = ""
+  }
+  searchRecentLoading.value = false
+  searchStatsLoading.value = false
+}
+
 function openSearchOverview(query: string, sgpServerId: string, historyLabel = query) {
   const text = normalizeSearchInputText(query)
   if (!text) return
   const normalizedServerId = normalizeSearchServerId(sgpServerId)
 
+  resetSearchInFlightRequests()
   navigateToPage("search")
   activeSearchQuery.value = text
   activeSearchServerId.value = normalizedServerId
@@ -2115,6 +2187,7 @@ function openSearchCandidate(candidate: SummonerSearchCandidate) {
 }
 
 function returnToSearchHome() {
+  resetSearchInFlightRequests()
   activeSearchQuery.value = ""
   searchRecentStats.value = null
   searchFullStats.value = null
@@ -2154,32 +2227,45 @@ async function loadSearchRanked(puuid: string, forceRefresh = false) {
 }
 
 async function loadSearchRecent(forceRefresh = false, previousLoaded?: number) {
-  if (!activeSearchQuery.value || searchRecentLoading.value) return false
+  const query = activeSearchQuery.value
+  const serverId = activeSearchServerId.value
+  if (!query) return false
+  const generation = ++searchRecentRequestGeneration
   if (forceRefresh) refreshGameTitleSelection()
   searchRecentLoading.value = true
   searchError.value = ""
   try {
     await ensureClientReady({ allowOffline: true })
+    if (generation !== searchRecentRequestGeneration) return false
     const stats = await searchPlayer(
-      activeSearchQuery.value,
+      query,
       searchRecentDepth.value,
-      activeSearchServerId.value,
+      serverId,
       forceRefresh,
     )
+    if (generation !== searchRecentRequestGeneration) return false
     searchRecentStats.value = stats
     if (status.value?.connected) void loadSearchRanked(stats.summoner.puuid, forceRefresh)
     if (typeof previousLoaded === "number" && stats.depthLoaded <= previousLoaded) {
       searchRecentHasMore.value = false
-    } else if (stats.depthLoaded > previousLoaded! || forceRefresh) {
+    } else if (
+      typeof previousLoaded !== "number" ||
+      stats.depthLoaded > previousLoaded ||
+      forceRefresh
+    ) {
       searchRecentHasMore.value = searchRecentDepth.value < MAX_RECENT_DEPTH
     }
     return true
   } catch (error) {
-    searchError.value = errorMessage(error)
-    notifyError("查询战绩读取失败", error)
+    if (generation === searchRecentRequestGeneration) {
+      searchError.value = errorMessage(error)
+      notifyError("查询战绩读取失败", error)
+    }
     return false
   } finally {
-    searchRecentLoading.value = false
+    if (generation === searchRecentRequestGeneration) {
+      searchRecentLoading.value = false
+    }
   }
 }
 
@@ -2203,35 +2289,49 @@ async function loadSearchRecentMore() {
 
 async function loadSearchStats(forceRefresh = false) {
   if (searchFullStats.value && !forceRefresh) return
-  if (!activeSearchQuery.value || searchStatsLoading.value) return
+  const query = activeSearchQuery.value
+  const serverId = activeSearchServerId.value
+  if (!query) return
+  if (activeSearchStatsRequestId) {
+    void cancelStatsLoad(activeSearchStatsRequestId).catch(() => {})
+    activeSearchStatsRequestId = ""
+  }
+  const generation = ++searchStatsRequestGeneration
   if (forceRefresh) refreshGameTitleSelection()
   const requestId = createRequestId("search-stats")
+  activeSearchStatsRequestId = requestId
   const startedAt = Date.now()
   searchStatsLoading.value = true
   searchError.value = ""
   beginProgress(requestId, searchStatsDepth.value)
   try {
     await ensureClientReady({ allowOffline: true })
+    if (generation !== searchStatsRequestGeneration) return
     const stats = await searchPlayerWithProgress(
-      activeSearchQuery.value,
+      query,
       searchStatsDepth.value,
       requestId,
-      activeSearchServerId.value,
+      serverId,
       forceRefresh,
     )
-    if (!progressOverlay.value.cancelled) {
+    if (generation === searchStatsRequestGeneration && !progressOverlay.value.cancelled) {
       searchFullStats.value = stats
       if (status.value?.connected) void loadSearchRanked(stats.summoner.puuid, forceRefresh)
     }
   } catch (error) {
-    if (!progressOverlay.value.cancelled) {
+    if (generation === searchStatsRequestGeneration && !progressOverlay.value.cancelled) {
       searchError.value = errorMessage(error)
       notifyError("查询统计读取失败", error)
     }
   } finally {
-    if (!progressOverlay.value.cancelled) await keepProgressVisible(startedAt)
+    if (generation === searchStatsRequestGeneration && !progressOverlay.value.cancelled) {
+      await keepProgressVisible(startedAt)
+    }
     endProgress(requestId)
-    searchStatsLoading.value = false
+    if (activeSearchStatsRequestId === requestId) activeSearchStatsRequestId = ""
+    if (generation === searchStatsRequestGeneration) {
+      searchStatsLoading.value = false
+    }
   }
 }
 
@@ -2315,17 +2415,17 @@ async function refreshLiveGame(options: { silent?: boolean; switchPage?: boolean
 }
 
 function toggleDarkMode() {
-  if (activeSkinId.value === "obsidian-prism-dark") {
+  if (activeSkinId.value === "jade-classic") {
+    darkModeEnabled.value = !darkModeEnabled.value
+    writeBooleanSetting(DARK_MODE_ENABLED_KEY, darkModeEnabled.value)
+    applyTheme(darkModeEnabled.value)
+    return
+  }
+  if (activeSkin.value.mode === "dark") {
     selectSkin("obsidian-prism-crystal")
-    return
-  }
-  if (activeSkinId.value === "obsidian-prism-crystal") {
+  } else {
     selectSkin("obsidian-prism-dark")
-    return
   }
-  darkModeEnabled.value = !darkModeEnabled.value
-  writeBooleanSetting(DARK_MODE_ENABLED_KEY, darkModeEnabled.value)
-  applyTheme(darkModeEnabled.value)
 }
 
 function applyRuntimeLogStatus(status: RuntimeLogStatus) {
@@ -2656,14 +2756,21 @@ watch(activePage, (page, previousPage) => {
 })
 
 onMounted(async () => {
+  appUnmounted = false
   void refreshRuntimeLogStatus()
   void initAppearanceRuntime()
   // 窗口恢复独立于战绩与本地接口初始化，避免被无关请求中断。
   void initWindowSizeSettings()
-  unlistenLocalApi = await listen<LocalApiRequestPayload>("local-api-request", (event) => {
+  const localApiUnlisten = await listen<LocalApiRequestPayload>("local-api-request", (event) => {
     void handleLocalApiRequest(event.payload)
   })
+  if (appUnmounted) {
+    localApiUnlisten()
+    return
+  }
+  unlistenLocalApi = localApiUnlisten
   await setLocalApiFrontendReady(true).catch(() => {})
+  if (appUnmounted) return
 
   void setQuickBenchSwapEnabled(readBooleanSetting(QUICK_BENCH_SWAP_ENABLED_KEY)).catch((error) => {
     notifyError("快速交换备战英雄初始化失败", error)
@@ -2671,19 +2778,26 @@ onMounted(async () => {
 
   void initializeGlobalBaselineData()
   await initAppVersionAndReleaseNotes()
+  if (appUnmounted) return
   startGameflowWatcher()
   if (chatStatusLockEnabled.value) startChatStatusLockWatcher()
   void checkForAppUpdate()
   drillCachePruneTimer = window.setInterval(pruneHiddenDrillCache, 60_000)
-  unlistenProgress = await listen<StatsLoadProgress>("stats-load-progress", (event) => {
+  const progressUnlisten = await listen<StatsLoadProgress>("stats-load-progress", (event) => {
     const progress = event.payload
     if (progress.requestId !== progressOverlay.value.requestId) return
     progressOverlay.value.loaded = progress.loaded
     progressOverlay.value.total = progress.total
   })
+  if (appUnmounted) {
+    progressUnlisten()
+    return
+  }
+  unlistenProgress = progressUnlisten
 })
 
 onUnmounted(() => {
+  appUnmounted = true
   if (detailedLoggingExpiryTimer !== null) window.clearTimeout(detailedLoggingExpiryTimer)
   void flushFrontendLogs()
   unlistenProgress?.()

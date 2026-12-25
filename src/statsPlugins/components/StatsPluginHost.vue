@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue"
 import { ArrowDown, ArrowUp, RotateCcw, SlidersHorizontal, Users } from "lucide-vue-next"
 import { HERO_ROLE_OPTIONS, heroRoleOverridesVersion } from "../../heroRoleOverrides"
 import type {
@@ -17,7 +17,7 @@ import {
   savePluginUserConfig,
   STATS_PLUGINS,
 } from "../registry"
-import { getHexBaseline } from "../shared/baseline"
+import { getHexBaseline, loadHexBaseline } from "../shared/baseline"
 import { HEX_VERSION_ORDER, parseManualFriends } from "../shared/hexMeta"
 import { filterGamesByHexVersion } from "../shared/matchUtils"
 import type {
@@ -76,14 +76,37 @@ const categoryFilter = ref<"all" | StatsPluginCategory>("all")
 const hexOnly = ref(true)
 const managerOpen = ref(false)
 const manualFriendsInput = ref(loadManualFriendsRaw())
+const debouncedFriendsRaw = ref(manualFriendsInput.value)
 const avgConversionRoles = ref<string[]>(loadAvgConvRoles())
 const pluginConfig = ref<PluginUserConfigItem[]>(loadPluginUserConfig())
 const activeDrilldown = ref<DrilldownRequest | null>(null)
+const baseline = shallowRef(getHexBaseline())
+let friendsDebounceTimer: number | null = null
+
+onMounted(() => {
+  void loadHexBaseline().then((data) => {
+    baseline.value = data
+  })
+})
+
+onBeforeUnmount(() => {
+  if (friendsDebounceTimer !== null) {
+    window.clearTimeout(friendsDebounceTimer)
+    friendsDebounceTimer = null
+  }
+})
 
 watch(
   () => props.versionFilter,
   (val) => {
     internalVersion.value = val
+  },
+)
+
+watch(
+  () => props.ownerPuuid || props.stats?.summoner.puuid || "",
+  () => {
+    activeDrilldown.value = null
   },
 )
 
@@ -96,7 +119,12 @@ watch(
 )
 
 watch(manualFriendsInput, (val) => {
-  saveManualFriendsRaw(val)
+  if (friendsDebounceTimer !== null) window.clearTimeout(friendsDebounceTimer)
+  friendsDebounceTimer = window.setTimeout(() => {
+    friendsDebounceTimer = null
+    debouncedFriendsRaw.value = val
+    saveManualFriendsRaw(val)
+  }, 250)
 })
 
 function setVersion(v: HexVersionFilter) {
@@ -114,7 +142,7 @@ function updateAvgConversionRoles(next: string[]) {
   }
 }
 
-const manualFriends = computed(() => parseManualFriends(manualFriendsInput.value))
+const manualFriends = computed(() => parseManualFriends(debouncedFriendsRaw.value))
 
 const itemMap = computed(() =>
   props.gameAssets.items.reduce<Record<number, GameAssetEntry>>((acc, e) => {
@@ -148,8 +176,6 @@ const filteredGames = computed(() =>
   filterGamesByHexVersion(scopedSourceGames.value, internalVersion.value),
 )
 
-const baseline = getHexBaseline()
-
 const pluginContext = computed<StatsPluginContext>(() => {
   void heroRoleOverridesVersion.value
   return {
@@ -163,7 +189,7 @@ const pluginContext = computed<StatsPluginContext>(() => {
     itemMap: itemMap.value,
     augmentMap: augmentMap.value,
     spellMap: spellMap.value,
-    baseline,
+    baseline: baseline.value,
     manualFriends: manualFriends.value,
     avgConversionRoles: avgConversionRoles.value,
     openMatch(game: RecentGame) {
@@ -199,15 +225,70 @@ const modeOrderedPlugins = computed(() =>
     .filter((x): x is { cfg: PluginUserConfigItem; def: StatsPluginDefinition } => Boolean(x)),
 )
 
+interface PluginMemoEntry {
+  games: RecentGame[]
+  allGames: RecentGame[]
+  versionFilter: HexVersionFilter
+  ownerPuuid: string
+  ownerLabel: string
+  champions: Record<number, ChampionSummaryItem>
+  gameAssets: GameAssetBundle
+  baseline: StatsPluginContext["baseline"]
+  roleVersion: number
+  friendsKey: string
+  avgRolesKey: string
+  data: StatsPluginRenderData | null
+}
+const pluginRenderCache = new Map<string, PluginMemoEntry>()
+
 const renderedCards = computed(() => {
   const ctx = pluginContext.value
+  const roleVersion = heroRoleOverridesVersion.value
+  const friendsKey = ctx.manualFriends.join(",")
+  const avgRolesKey = ctx.avgConversionRoles.join(",")
   const out: { def: StatsPluginDefinition; data: StatsPluginRenderData }[] = []
   for (const { cfg, def } of modeOrderedPlugins.value) {
     if (!cfg.enabled) continue
     if (props.mode === "deep" && categoryFilter.value !== "all" && def.category !== categoryFilter.value) {
       continue
     }
-    const data = def.compute(ctx)
+    const prev = pluginRenderCache.get(def.id)
+    const needsFriends = def.tabGroup === "squad"
+    const needsAvgRoles = def.id === "hex.version-overview"
+    const cacheHit =
+      prev &&
+      prev.games === ctx.games &&
+      prev.allGames === ctx.allGames &&
+      prev.versionFilter === ctx.versionFilter &&
+      prev.ownerPuuid === ctx.ownerPuuid &&
+      prev.ownerLabel === ctx.ownerLabel &&
+      prev.champions === ctx.champions &&
+      prev.gameAssets === ctx.gameAssets &&
+      prev.baseline === ctx.baseline &&
+      prev.roleVersion === roleVersion &&
+      (!needsFriends || prev.friendsKey === friendsKey) &&
+      (!needsAvgRoles || prev.avgRolesKey === avgRolesKey)
+
+    let data: StatsPluginRenderData | null
+    if (cacheHit) {
+      data = prev.data
+    } else {
+      data = def.compute(ctx)
+      pluginRenderCache.set(def.id, {
+        games: ctx.games,
+        allGames: ctx.allGames,
+        versionFilter: ctx.versionFilter,
+        ownerPuuid: ctx.ownerPuuid,
+        ownerLabel: ctx.ownerLabel,
+        champions: ctx.champions,
+        gameAssets: ctx.gameAssets,
+        baseline: ctx.baseline,
+        roleVersion,
+        friendsKey,
+        avgRolesKey,
+        data,
+      })
+    }
     if (data) out.push({ def, data })
   }
   return out

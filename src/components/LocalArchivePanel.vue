@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue"
+import { computed, onMounted, ref, watch } from "vue"
 import {
   CloudDownload,
   Database,
@@ -48,6 +48,11 @@ const status = ref<LocalArchiveStatus | null>(null)
 const profiles = ref<LocalProfileSummary[]>([])
 const feedback = ref("")
 const feedbackKind = ref<"ok" | "err">("ok")
+let refreshSeq = 0
+
+const archiveMutating = computed(
+  () => syncing.value || resetting.value || restoring.value || Boolean(deletingKey.value),
+)
 
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
@@ -63,21 +68,26 @@ function profileLabel(p: LocalProfileSummary) {
 }
 
 async function refresh() {
+  const seq = ++refreshSeq
   loading.value = true
   try {
     const [st, profs] = await Promise.all([localArchiveStatus(), listLocalProfiles()])
+    if (seq !== refreshSeq) return
     status.value = st
     profiles.value = profs
   } catch (error) {
+    if (seq !== refreshSeq) return
     feedbackKind.value = "err"
     feedback.value = error instanceof Error ? error.message : String(error)
   } finally {
-    loading.value = false
+    if (seq === refreshSeq) {
+      loading.value = false
+    }
   }
 }
 
 async function runSync() {
-  if (syncing.value || resetting.value) return
+  if (archiveMutating.value) return
   syncing.value = true
   confirmReset.value = false
   feedback.value = ""
@@ -97,7 +107,7 @@ async function runSync() {
 }
 
 async function runResetAndResync() {
-  if (resetting.value || syncing.value) return
+  if (archiveMutating.value) return
   resetting.value = true
   confirmReset.value = false
   feedback.value = ""
@@ -117,7 +127,7 @@ async function runResetAndResync() {
 }
 
 async function runExportBackup() {
-  if (exporting.value) return
+  if (exporting.value || archiveMutating.value) return
   exporting.value = true
   feedback.value = ""
   try {
@@ -134,7 +144,7 @@ async function runExportBackup() {
 
 async function runRestoreBackup() {
   const path = restorePath.value.trim()
-  if (!path || restoring.value) return
+  if (!path || archiveMutating.value) return
   restoring.value = true
   feedback.value = ""
   try {
@@ -169,7 +179,7 @@ function profileKey(p: LocalProfileSummary) {
 
 async function runDeleteProfile(p: LocalProfileSummary) {
   const key = profileKey(p)
-  if (deletingKey.value) return
+  if (archiveMutating.value) return
   deletingKey.value = key
   confirmDeleteKey.value = ""
   feedback.value = ""

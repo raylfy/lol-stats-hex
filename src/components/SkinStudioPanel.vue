@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue"
+import { computed, onBeforeUnmount, onMounted, ref } from "vue"
 import {
   Check,
   Copy,
@@ -50,6 +50,8 @@ const localWallpaperPath = ref("")
 const wpBusy = ref(false)
 const wpFeedback = ref("")
 const wpFeedbackKind = ref<"ok" | "err">("ok")
+let promptCopyTimer: number | null = null
+let wallpaperApplySeq = 0
 
 const filteredSteamItems = computed(() => {
   const kw = steamSearch.value.trim().toLowerCase()
@@ -67,7 +69,9 @@ async function copyAiSkinPrompt() {
     promptCopied.value = true
     skinFeedbackKind.value = "ok"
     skinFeedback.value = "已复制 AI 做皮肤提示词！直接发给任意 AI，把返回的 JSON 粘贴到下方即可导入。"
-    window.setTimeout(() => {
+    if (promptCopyTimer !== null) window.clearTimeout(promptCopyTimer)
+    promptCopyTimer = window.setTimeout(() => {
+      promptCopyTimer = null
       promptCopied.value = false
     }, 2500)
   } catch (error) {
@@ -125,8 +129,11 @@ async function scanSteam() {
   steamLoading.value = true
   wpFeedback.value = ""
   try {
-    updateWallpaperConfig({ customWorkshopDir: steamCustomDir.value.trim() })
-    const res = await scanSteamWallpapers(steamCustomDir.value.trim() || undefined)
+    const trimmedDir = steamCustomDir.value.trim()
+    if (trimmedDir !== (wallpaperConfig.value.customWorkshopDir || "")) {
+      updateWallpaperConfig({ customWorkshopDir: trimmedDir })
+    }
+    const res = await scanSteamWallpapers(trimmedDir || undefined)
     steamRoots.value = res.workshopRoots
     steamItems.value = res.items
     if (!res.items.length) {
@@ -149,6 +156,7 @@ async function scanSteam() {
 
 function applySteamWallpaper(item: SteamWallpaperItem) {
   if (!item.mediaUrl) return
+  wallpaperApplySeq += 1
   updateWallpaperConfig({
     enabled: true,
     sourceType: "steam",
@@ -165,10 +173,12 @@ function applySteamWallpaper(item: SteamWallpaperItem) {
 async function applyLocalWallpaper() {
   const path = localWallpaperPath.value.trim()
   if (!path || wpBusy.value) return
+  const seq = ++wallpaperApplySeq
   wpBusy.value = true
   wpFeedback.value = ""
   try {
     const reg = await registerWallpaperFile(path)
+    if (seq !== wallpaperApplySeq) return
     updateWallpaperConfig({
       enabled: true,
       sourceType: "local",
@@ -182,14 +192,17 @@ async function applyLocalWallpaper() {
     wpFeedback.value = `已应用本地壁纸：${reg.fileName}`
     localWallpaperPath.value = ""
   } catch (error) {
-    wpFeedbackKind.value = "err"
-    wpFeedback.value = error instanceof Error ? error.message : String(error)
+    if (seq === wallpaperApplySeq) {
+      wpFeedbackKind.value = "err"
+      wpFeedback.value = error instanceof Error ? error.message : String(error)
+    }
   } finally {
     wpBusy.value = false
   }
 }
 
 function disableWallpaper() {
+  wallpaperApplySeq += 1
   updateWallpaperConfig({ enabled: false })
   wpFeedbackKind.value = "ok"
   wpFeedback.value = "已关闭背景壁纸"
@@ -197,6 +210,13 @@ function disableWallpaper() {
 
 onMounted(() => {
   void scanSteam()
+})
+
+onBeforeUnmount(() => {
+  if (promptCopyTimer !== null) {
+    window.clearTimeout(promptCopyTimer)
+    promptCopyTimer = null
+  }
 })
 </script>
 
@@ -378,6 +398,18 @@ onMounted(() => {
           />
         </label>
       </div>
+
+      <label class="wp-toggle-bar">
+        <div class="wp-toggle-copy">
+          <strong>使用其他软件时自动暂停动态壁纸</strong>
+          <span>切换至其他窗口或最小化时暂停视频解码与背景动态特效，降低 CPU / GPU 占用</span>
+        </div>
+        <input
+          type="checkbox"
+          :checked="wallpaperConfig.pauseOnInactive"
+          @change="updateWallpaperConfig({ pauseOnInactive: ($event.target as HTMLInputElement).checked })"
+        />
+      </label>
 
       <!-- 自定义 Steam 目录 / 本地文件 -->
       <div class="wp-path-grid">
@@ -729,6 +761,42 @@ onMounted(() => {
 .wp-slider input {
   width: 100%;
   accent-color: #669df6;
+}
+
+.wp-toggle-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(130, 150, 170, 0.24);
+  background: rgba(130, 150, 170, 0.06);
+  cursor: pointer;
+}
+
+.wp-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wp-toggle-copy strong {
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.wp-toggle-copy span {
+  font-size: 11px;
+  opacity: 0.74;
+}
+
+.wp-toggle-bar input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  accent-color: #2563eb;
+  cursor: pointer;
 }
 
 .wp-path-grid {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { ArrowLeft, X } from "lucide-vue-next"
 import type {
   ChampionSummaryItem,
@@ -27,14 +27,24 @@ const emit = defineEmits<{
   openMatch: [payload: OpenMatchPayload]
 }>()
 
+const INITIAL_BATCH_SIZE = 20
+const LOAD_MORE_STEP = 30
 const selectedFriendHero = ref<DrilldownHeroRow | null>(null)
+const visibleCount = ref(INITIAL_BATCH_SIZE)
+const loadMoreSentinelRef = ref<HTMLElement | null>(null)
+let loadMoreObserver: IntersectionObserver | null = null
 
 watch(
   () => props.request,
   () => {
     selectedFriendHero.value = null
+    visibleCount.value = INITIAL_BATCH_SIZE
   },
 )
+
+watch(selectedFriendHero, () => {
+  visibleCount.value = INITIAL_BATCH_SIZE
+})
 
 const activeMatches = computed<RecentGame[]>(() => {
   if (selectedFriendHero.value) return selectedFriendHero.value.matches
@@ -44,6 +54,39 @@ const activeMatches = computed<RecentGame[]>(() => {
 const sortedMatches = computed<RecentGame[]>(() =>
   [...activeMatches.value].sort((a, b) => b.gameCreation - a.gameCreation),
 )
+
+const visibleMatches = computed<RecentGame[]>(() =>
+  sortedMatches.value.slice(0, visibleCount.value),
+)
+
+const hasMoreMatches = computed(
+  () => visibleMatches.value.length < sortedMatches.value.length,
+)
+
+function loadMoreMatches() {
+  if (!hasMoreMatches.value) return
+  visibleCount.value = Math.min(sortedMatches.value.length, visibleCount.value + LOAD_MORE_STEP)
+}
+
+watch(loadMoreSentinelRef, (el) => {
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
+  if (!el || typeof IntersectionObserver === "undefined") return
+  loadMoreObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        loadMoreMatches()
+      }
+    },
+    { rootMargin: "120px" },
+  )
+  loadMoreObserver.observe(el)
+})
+
+onBeforeUnmount(() => {
+  loadMoreObserver?.disconnect()
+  loadMoreObserver = null
+})
 
 const activeHeading = computed(() => {
   if (selectedFriendHero.value && props.request?.friendTopHeroes) {
@@ -119,17 +162,23 @@ function handleOpenMatch(payload: OpenMatchPayload) {
             </button>
           </div>
 
-          <GameRecordList
-            v-else
-            :games="sortedMatches"
-            :champions="props.champions"
-            :game-assets="props.gameAssets"
-            :sgp-server-id="props.sgpServerId"
-            :owner-label="props.ownerLabel"
-            :owner-puuid="props.ownerPuuid"
-            external-detail
-            @open-match="handleOpenMatch"
-          />
+          <template v-else>
+            <GameRecordList
+              :games="visibleMatches"
+              :champions="props.champions"
+              :game-assets="props.gameAssets"
+              :sgp-server-id="props.sgpServerId"
+              :owner-label="props.ownerLabel"
+              :owner-puuid="props.ownerPuuid"
+              external-detail
+              @open-match="handleOpenMatch"
+            />
+            <div v-if="hasMoreMatches" ref="loadMoreSentinelRef" class="drill-load-more">
+              <button type="button" class="drill-more-btn" @click="loadMoreMatches">
+                加载更多（已显示 {{ visibleMatches.length }} / {{ sortedMatches.length }} 局）
+              </button>
+            </div>
+          </template>
         </div>
       </section>
     </div>
@@ -285,5 +334,27 @@ function handleOpenMatch(payload: OpenMatchPayload) {
 }
 .tone-accent {
   color: #24685a;
+}
+
+.drill-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 12px 0 4px;
+}
+
+.drill-more-btn {
+  padding: 7px 16px;
+  border: 1px solid #cad6df;
+  border-radius: 7px;
+  background: #fff;
+  color: #1f4f48;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.drill-more-btn:hover {
+  border-color: #2e7d6b;
+  background: #edf5f3;
 }
 </style>

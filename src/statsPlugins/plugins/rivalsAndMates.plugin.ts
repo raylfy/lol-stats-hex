@@ -47,8 +47,9 @@ export const rivalsAndMatesPlugin: StatsPluginDefinition = {
           }
         } else {
           if (p.puuid) {
-            const op = opps.get(p.puuid) || {
-              pid: p.puuid,
+            const normPid = p.puuid.trim().toLowerCase()
+            const op = opps.get(normPid) || {
+              pid: normPid,
               name: maskRiotId(playerDisplayName(p)),
               games: 0,
               wins: 0,
@@ -59,7 +60,7 @@ export const rivalsAndMatesPlugin: StatsPluginDefinition = {
             op.wins += g.win ? 1 : 0
             if (p.championId) op.hc[p.championId] = (op.hc[p.championId] || 0) + 1
             op.matches.push(g)
-            opps.set(p.puuid, op)
+            opps.set(normPid, op)
           }
           if (p.championId) {
             const eh = enemyHeroes.get(p.championId) || {
@@ -98,11 +99,8 @@ export const rivalsAndMatesPlugin: StatsPluginDefinition = {
       return null
     }
 
-    const nemesis =
-      pickOpp(false, null, (wr) => wr < 0.5) || pickOpp(false, null)
-    const luckyStar =
-      pickOpp(true, nemesis?.pid || null, (wr) => wr > 0.5) ||
-      pickOpp(true, nemesis?.pid || null)
+    const nemesis = pickOpp(false, null, (wr) => wr < 0.5)
+    const luckyStar = pickOpp(true, nemesis?.pid || null, (wr) => wr > 0.5)
 
     const personRows: RankRow[] = []
     if (nemesis) {

@@ -1,4 +1,5 @@
 import { shallowRef } from "vue"
+import { heroRoleOverridesVersion } from "./heroRoleOverrides"
 import {
   calculateGlobalRating,
   calculateOfficialRating,
@@ -23,12 +24,13 @@ export interface GamePresentation {
 interface PresentationCacheEntry {
   baselines?: ReadonlyMap<number, GlobalChampionBaseline>
   titleVersion: number
+  roleVersion: number
   value: GamePresentation
 }
 
 // 战绩列表会在同一帧内多次读取评分、称号和全服分；按对局和定位上下文缓存，
-// 避免每个模板表达式都重新扫描同局参与者。刷新称号种子后通过 titleVersion 自动失效。
-const presentationCache = new WeakMap<RecentGame, Map<RatingContext, PresentationCacheEntry>>()
+// 避免每个模板表达式都重新扫描同局参与者。刷新称号种子或英雄定位覆盖后自动失效。
+const presentationCache = new WeakMap<RecentGame, WeakMap<RatingContext, PresentationCacheEntry>>()
 const reactiveTitleSelectionVersion = shallowRef(titleSelectionVersion())
 
 /** 重新抽取界面展示称号，并让所有已缓存的战绩展示立即失效。 */
@@ -44,14 +46,20 @@ export function gamePresentation(
 ): GamePresentation {
   // 读取响应式版本，使在 Vue 计算属性和渲染函数中的调用能随刷新立即更新。
   const titleVersion = reactiveTitleSelectionVersion.value
+  const roleVersion = heroRoleOverridesVersion.value
   let contextCache = presentationCache.get(game)
   if (!contextCache) {
-    contextCache = new Map<RatingContext, PresentationCacheEntry>()
+    contextCache = new WeakMap<RatingContext, PresentationCacheEntry>()
     presentationCache.set(game, contextCache)
   }
 
   const cached = contextCache.get(context)
-  if (cached && cached.baselines === baselines && cached.titleVersion === titleVersion) {
+  if (
+    cached &&
+    cached.baselines === baselines &&
+    cached.titleVersion === titleVersion &&
+    cached.roleVersion === roleVersion
+  ) {
     return cached.value
   }
 
@@ -62,6 +70,6 @@ export function gamePresentation(
     globalBaselines: baselines,
   })
   const value = { rating, globalRating, titleSet }
-  contextCache.set(context, { baselines, titleVersion, value })
+  contextCache.set(context, { baselines, titleVersion, roleVersion, value })
   return value
 }

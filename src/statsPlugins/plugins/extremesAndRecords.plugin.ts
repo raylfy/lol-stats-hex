@@ -31,7 +31,10 @@ export const extremesAndRecordsPlugin: StatsPluginDefinition = {
       busiestGames.reduce((s, g) => s + g.gameDuration, 0) / 3600
     ).toFixed(1)
     const busiestWeekday = busiestDate
-      ? WEEKDAYS[new Date(`${busiestDate}T12:00:00+08:00`).getDay()]
+      ? (() => {
+          const [y = 0, m = 1, d = 1] = busiestDate.split("-").map(Number)
+          return WEEKDAYS[new Date(y, m - 1, d).getDay()] || ""
+        })()
       : ""
 
     const wins = ctx.games.filter((g) => g.win)

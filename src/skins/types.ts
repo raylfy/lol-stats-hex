@@ -53,5 +53,7 @@ export interface WallpaperConfig {
   blurPx: number
   surfaceGlass: number
   scrim: number
+  /** 切换到其他软件或窗口失焦/最小化时自动暂停动态壁纸以节省资源 */
+  pauseOnInactive: boolean
   customWorkshopDir: string
 }

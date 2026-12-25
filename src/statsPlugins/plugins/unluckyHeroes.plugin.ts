@@ -1,7 +1,7 @@
 import { championName } from "../../utils"
 import type { RecentGame } from "../../types"
 import type { RankRow, StatsPluginDefinition } from "../types"
-import { baselineAugmentName } from "../shared/baseline"
+import { baselineAugmentName, canonicalAugmentId, isHexBaselineLoaded } from "../shared/baseline"
 import { pct } from "../shared/matchUtils"
 
 export const unluckyHeroesPlugin: StatsPluginDefinition = {
@@ -13,6 +13,14 @@ export const unluckyHeroesPlugin: StatsPluginDefinition = {
   order: 40,
   compute(ctx) {
     if (!ctx.games.length) return null
+    if (!isHexBaselineLoaded(ctx.baseline)) {
+      return {
+        kicker: "非酋榜 · 前 5% 分段基准",
+        headline: "正在加载前 5% 分段海克斯基准…",
+        subtitle: "基准加载完成后自动计算各英雄发牌员针对度",
+        blocks: [{ type: "notice", text: "正在加载海克斯基准数据，请稍候…", tone: "default" }],
+      }
+    }
     const blHeroes = ctx.baseline.heroes || {}
 
     const byHero = new Map<number, RecentGame[]>()
@@ -55,9 +63,12 @@ export const unluckyHeroesPlugin: StatsPluginDefinition = {
 
       const pickedSet = new Map<string, number>()
       for (const g of ms) {
-        for (const aid of g.augmentIds || []) {
-          if (!aid) continue
-          const k = String(aid)
+        const seenInGame = new Set<number>()
+        for (const rawAid of g.augmentIds || []) {
+          const canon = canonicalAugmentId(rawAid, ctx.augmentMap, ctx.baseline)
+          if (!canon || seenInGame.has(canon)) continue
+          seenInGame.add(canon)
+          const k = String(canon)
           pickedSet.set(k, (pickedSet.get(k) || 0) + 1)
         }
       }

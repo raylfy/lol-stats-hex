@@ -40,7 +40,7 @@ export const aceHeroesPlugin: StatsPluginDefinition = {
       cur.games += 1
       cur.wins += g.win ? 1 : 0
       cur.dmgSum += g.damageToChampions || 0
-      const healMate = g.totalHealsOnTeammates ?? g.totalHeal ?? 0
+      const healMate = g.totalHealsOnTeammates ?? 0
       const shieldMate = g.totalDamageShieldedOnTeammates || 0
       cur.nurseSum += healMate + shieldMate
       cur.ccSum += g.timeCCingOthers || 0
@@ -98,8 +98,12 @@ export const aceHeroesPlugin: StatsPluginDefinition = {
       }
     })
 
-    const enchanters = all
-      .filter((x) => baseHeroRole(x.hid, ctx.champions) === "软辅" && x.nurseSum > 0)
+    const enchanterFloor = Math.min(wrFloor, 2)
+    const enchanterCandidates = all.filter(
+      (x) => baseHeroRole(x.hid, ctx.champions) === "软辅" && x.nurseSum > 0,
+    )
+    const qualifiedEnchanters = enchanterCandidates.filter((x) => x.games >= enchanterFloor)
+    const enchanters = (qualifiedEnchanters.length ? qualifiedEnchanters : enchanterCandidates)
       .sort((a, b) => b.nurseSum / b.games - a.nurseSum / a.games)
       .slice(0, 5)
     const maxNurse = enchanters[0] ? enchanters[0].nurseSum / enchanters[0].games : 1

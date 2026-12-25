@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onBeforeUnmount, ref, watch } from "vue"
 import { BookmarkCheck, BookmarkPlus, LoaderCircle, RefreshCw, RotateCcw } from "lucide-vue-next"
 import { archivePlayerProfile, deleteLocalProfile, listLocalProfiles } from "../api"
 import type {
@@ -102,6 +102,11 @@ const tierLabels: Record<string, string> = {
   CHALLENGER: "最强王者",
 }
 
+function isHexAramQueueGame(game: RecentGame) {
+  const mode = String(game.gameMode || "").toUpperCase()
+  return hexAramQueueIds.has(game.queueId) || mode === "STRAWBERRY" || mode === "KIWI"
+}
+
 const queueOptions: QueueOption[] = [
   {
     key: "ranked",
@@ -118,12 +123,13 @@ const queueOptions: QueueOption[] = [
   {
     key: "arena",
     label: "海克斯大乱斗",
-    matches: (game) => hexAramQueueIds.has(game.queueId),
+    matches: (game) => isHexAramQueueGame(game),
   },
   {
     key: "aram",
     label: "大乱斗",
-    matches: (game) => aramQueueIds.has(game.queueId) || game.gameMode === "ARAM",
+    matches: (game) =>
+      !isHexAramQueueGame(game) && (aramQueueIds.has(game.queueId) || game.gameMode === "ARAM"),
   },
 ]
 
@@ -471,6 +477,11 @@ function closeStatsDatePicker() {
   statsDatePickerOpen.value = false
 }
 
+onBeforeUnmount(() => {
+  window.clearTimeout(statsDepthCloseTimer)
+  window.clearTimeout(statsDateCloseTimer)
+})
+
 function clearStatsDateFilter() {
   statsDateStart.value = ""
   statsDateEnd.value = ""
@@ -656,8 +667,10 @@ function buildChampionStats(games: RecentGame[]): ChampionStat[] {
       )
       const healing = championGames.reduce((sum, game) => sum + game.totalHeal, 0)
       const teamHealing = championGames.reduce((sum, game) => sum + game.teamTotalHeal, 0)
-      const damageShare = ratio(damage, teamDamage)
-      const goldShare = ratio(gold, teamGold)
+      const rawDamageShare = teamDamage > 0 ? damage / teamDamage : 0
+      const rawGoldShare = teamGold > 0 ? gold / teamGold : 0
+      const damageShare = round2(rawDamageShare)
+      const goldShare = round2(rawGoldShare)
 
       return {
         championId,
@@ -673,7 +686,7 @@ function buildChampionStats(games: RecentGame[]): ChampionStat[] {
         averageDamageToChampions: average(damage, championGames.length),
         averageCs: average(cs, championGames.length),
         damageShare,
-        damageConversionRate: goldShare === 0 ? 0 : round2(damageShare / goldShare),
+        damageConversionRate: rawGoldShare === 0 ? 0 : round2(rawDamageShare / rawGoldShare),
         mitigationShare: ratio(mitigated, teamMitigated),
         healingShare: ratio(healing, teamHealing),
         goldShare,

@@ -24,6 +24,7 @@ const ARAMHEX_URL = "https://aramhex.com/"
 const ARAMKIT_URL = "https://aramkit.com/zh-CN"
 
 const activeTab = ref<ToolTab>("aramhex")
+const visitedTabs = ref<Set<ToolTab>>(new Set(["aramhex"]))
 const aramhexFrameRef = ref<HTMLIFrameElement | null>(null)
 const aramkitFrameRef = ref<HTMLIFrameElement | null>(null)
 const aramkitLiveFrameRef = ref<HTMLIFrameElement | null>(null)
@@ -60,6 +61,9 @@ watch(
 function activateTab(tab: ToolTab) {
   if (tab === "liveChampion" && !liveChampionUrl.value) return
   activeTab.value = tab
+  if (!visitedTabs.value.has(tab)) {
+    visitedTabs.value = new Set([...visitedTabs.value, tab])
+  }
 }
 
 async function openExternalInBrowser() {
@@ -166,30 +170,36 @@ function aramkitChampionUrl(champion: ChampionSummaryItem) {
 
     <section class="aramkit-tool" v-show="activeTab === 'aramhex'">
       <iframe
+        v-if="visitedTabs.has('aramhex')"
         ref="aramhexFrameRef"
         class="aramkit-frame"
         :src="ARAMHEX_URL"
         title="AramHex 海克斯大乱斗数据站"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
         referrerpolicy="no-referrer-when-downgrade"
       ></iframe>
     </section>
 
     <section class="aramkit-tool" v-show="activeTab === 'aramkit'">
       <iframe
+        v-if="visitedTabs.has('aramkit')"
         ref="aramkitFrameRef"
         class="aramkit-frame"
         :src="ARAMKIT_URL"
         title="ARAMKit 第三方页面"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
         referrerpolicy="no-referrer-when-downgrade"
       ></iframe>
     </section>
 
     <section class="aramkit-tool" v-show="activeTab === 'liveChampion' && liveChampionUrl">
       <iframe
+        v-if="visitedTabs.has('liveChampion') && liveChampionUrl"
         ref="aramkitLiveFrameRef"
         class="aramkit-frame"
         :src="liveChampionUrl"
         title="ARAMKit 实时英雄页面"
+        sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox"
         referrerpolicy="no-referrer-when-downgrade"
       ></iframe>
     </section>

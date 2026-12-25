@@ -1,6 +1,6 @@
 import type { RecentGame } from "../../types"
 import type { RankRow, StatsPluginDefinition } from "../types"
-import { baselineAugmentName } from "../shared/baseline"
+import { baselineAugmentName, canonicalAugmentId, isHexBaselineLoaded } from "../shared/baseline"
 import { pct, wrTone } from "../shared/matchUtils"
 
 export const augmentVsBaselinePlugin: StatsPluginDefinition = {
@@ -16,8 +16,11 @@ export const augmentVsBaselinePlugin: StatsPluginDefinition = {
 
     const byAug = new Map<number, { aid: number; g: number; w: number; matches: RecentGame[] }>()
     for (const g of ctx.games) {
-      for (const aid of g.augmentIds || []) {
-        if (!aid) continue
+      const seenInGame = new Set<number>()
+      for (const rawAid of g.augmentIds || []) {
+        const aid = canonicalAugmentId(rawAid, ctx.augmentMap, ctx.baseline)
+        if (!aid || seenInGame.has(aid)) continue
+        seenInGame.add(aid)
         const st = byAug.get(aid) || { aid, g: 0, w: 0, matches: [] }
         st.g += 1
         st.w += g.win ? 1 : 0
@@ -111,6 +114,8 @@ export const augmentVsBaselinePlugin: StatsPluginDefinition = {
       .slice(0, 5)
       .map((x, idx) => toCmpRow(x, idx, false))
 
+    const baselineReady = isHexBaselineLoaded(ctx.baseline)
+    const emptyCmpText = baselineReady ? "样本不足" : "正在加载大盘基准…"
     const bl = ctx.baseline
     return {
       kicker: `海克斯统计 · 对照 ${bl.patch || "16.24"} ${bl.band_label || "前5%分段"}`,
@@ -123,13 +128,13 @@ export const augmentVsBaselinePlugin: StatsPluginDefinition = {
             title: "比前 5% 大盘高最多 Top 5",
             subtitle: "真·版本答案",
             tone: "green",
-            blocks: [{ type: "rankList", rows: above, emptyText: "样本不足" }],
+            blocks: [{ type: "rankList", rows: above, emptyText: emptyCmpText }],
           },
           right: {
             title: "比前 5% 大盘低最多 Top 5",
             subtitle: "下次别盲选啦",
             tone: "red",
-            blocks: [{ type: "rankList", rows: below, emptyText: "样本不足" }],
+            blocks: [{ type: "rankList", rows: below, emptyText: emptyCmpText }],
           },
         },
         {

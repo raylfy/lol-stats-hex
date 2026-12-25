@@ -19,7 +19,8 @@ import {
 } from "../funStats"
 import { copyElementAsPng } from "../imageShare"
 import { globalBaselinesByChampionId } from "../globalBaselines"
-import { heroRoleOverridesVersion } from "../heroRoleOverrides"
+import { heroRoleOverridesVersion, normalizePlayerRoleToCategory } from "../heroRoleOverrides"
+import { canonicalItemId } from "../statsPlugins/shared/hexMeta"
 import { notifyKey } from "../notifications"
 import { getPlayerEloEstimateTask, startPlayerEloEstimateTask } from "../api"
 import type {
@@ -190,11 +191,20 @@ const funStatsLoading = ref(false)
 const playerEloEstimate = ref<PlayerEloEstimateResponse | null>(null)
 const playerEloLoading = ref(false)
 const playerEloError = ref("")
-const dataFilterHintVisible = ref(localStorage.getItem(DATA_FILTER_HINT_SEEN_KEY) !== "1")
+const dataFilterHintVisible = ref(
+  (() => {
+    try {
+      return localStorage.getItem(DATA_FILTER_HINT_SEEN_KEY) !== "1"
+    } catch {
+      return false
+    }
+  })(),
+)
 const notify = inject(notifyKey, () => 0)
 let savedTableScrollTop = 0
 let savedPageScrollTop = 0
 let playerEloRequestToken = 0
+let funStatsRequestToken = 0
 let playerEloPollTimer: number | null = null
 let detailLoadObserver: IntersectionObserver | null = null
 const selectedChampionId = computed(() => {
@@ -321,9 +331,11 @@ const playerProfile = computed(() => {
 })
 const roleDistributionProfile = computed(() => {
   void heroRoleOverridesVersion.value
+  const baseGames = props.stats?.recentGames || []
   const source = props.roleSourceGames && props.roleSourceGames.length
     ? props.roleSourceGames
-    : props.stats?.recentGames || []
+    : baseGames
+  if (source === baseGames) return playerProfile.value
   return buildPlayerProfile(source, ratingContext.value, {
     globalBaselines: globalBaselinesByChampionId.value,
   })
@@ -457,12 +469,19 @@ function encounterSearchSummary(entry: EncounterStatsRow) {
 }
 
 function roleBarLabel(label: string) {
-  return ["战士", "刺客", "纯刺客", "战士刺客", "半肉刺客"].includes(label) ? "战刺" : label
+  if (label === "功能C" || label === "工具人") return "法师"
+  if (label === "软辅" || label === "护盾辅助") return "辅助"
+  if (label === "坦克" || label === "前排") return "坦克"
+  if (label === "半肉战士") return "半肉战士"
+  if (label === "ADC" || label === "射手") return "ADC"
+  return normalizePlayerRoleToCategory("unknown", label)
 }
 
 watch(
   () => props.stats,
   () => {
+    funStatsRequestToken += 1
+    funStatsLoading.value = false
     selectedStatsGamesFilter.value = null
     selectedStatsVisibleCount.value = DETAIL_GAME_BATCH_SIZE
     championSearch.value = ""
@@ -602,7 +621,11 @@ onBeforeUnmount(() => {
 async function toggleFunStats() {
   if (dataFilterHintVisible.value) {
     dataFilterHintVisible.value = false
-    localStorage.setItem(DATA_FILTER_HINT_SEEN_KEY, "1")
+    try {
+      localStorage.setItem(DATA_FILTER_HINT_SEEN_KEY, "1")
+    } catch {
+      // 忽略存储配额/隐私模式异常
+    }
   }
 
   if (funStatsVisible.value) {
@@ -617,7 +640,8 @@ async function toggleFunStats() {
 
 async function loadFunStats(force: boolean) {
   const games = props.stats?.recentGames || []
-  if (!games.length || funStatsLoading.value) return
+  if (!games.length) return
+  const token = ++funStatsRequestToken
 
   funStatsLoading.value = true
   try {
@@ -630,13 +654,14 @@ async function loadFunStats(force: boolean) {
     if (!force) {
       const cached = loadCachedFunStats(key)
       if (cached) {
-        funStatsResult.value = cached
+        if (token === funStatsRequestToken) funStatsResult.value = cached
         return
       }
     }
 
     await nextTick()
     await new Promise((resolve) => window.setTimeout(resolve, 0))
+    if (token !== funStatsRequestToken) return
     const result = calculateFunStats(
       games,
       ratingContext.value,
@@ -644,9 +669,11 @@ async function loadFunStats(force: boolean) {
       funStatsResult.value?.penetration.goldRange,
       funStatsResult.value?.augment,
     )
+    if (token !== funStatsRequestToken) return
     funStatsResult.value = result
     persistCurrentFunStats(key, result)
   } catch (error) {
+    if (token !== funStatsRequestToken) return
     funStatsVisible.value = false
     notify({
       kind: "error",
@@ -655,7 +682,9 @@ async function loadFunStats(force: boolean) {
       duration: 7000,
     })
   } finally {
-    funStatsLoading.value = false
+    if (token === funStatsRequestToken) {
+      funStatsLoading.value = false
+    }
   }
 }
 
@@ -774,7 +803,7 @@ function gameMatchesStatsSelection(game: RecentGame, selection: StatsGameSelecti
     case "augment":
       return (game.augmentIds || []).some((augmentId) => augmentId === numericId)
     case "item":
-      return (game.itemIds || []).some((itemId) => itemId === numericId)
+      return (game.itemIds || []).some((itemId) => canonicalItemId(itemId) === numericId)
     case "allySummoner":
       return relatedPlayers(game, "ally").some(
         (player) => normalizePuuidKey(player.puuid) === normalizePuuidKey(String(selection.id)),
@@ -1022,12 +1051,18 @@ function buildUsageStats(
   >()
 
   for (const game of games) {
-    const ids = pickIds(game)
-      .map((id) => Number(id))
-      .filter((id) => id > 0 && shouldTrackUsageAsset(assetMap[id], kind))
-    if (!ids.length) continue
+    const uniqueIds = new Set<number>()
+    for (const rawId of pickIds(game)) {
+      const numericRaw = Number(rawId)
+      if (numericRaw <= 0) continue
+      const normalizedId = kind === "item" ? canonicalItemId(numericRaw) : numericRaw
+      const asset = assetMap[normalizedId] || assetMap[numericRaw]
+      if (!shouldTrackUsageAsset(asset, kind)) continue
+      uniqueIds.add(normalizedId)
+    }
+    if (!uniqueIds.size) continue
 
-    for (const id of ids) {
+    for (const id of uniqueIds) {
       const current = rows.get(id) || {
         games: 0,
         wins: 0,
@@ -2754,8 +2789,8 @@ async function openHiddenRating(url: string) {
               <div class="mobile-items-kda">
                 <div class="mobile-items">
                   <AssetIcon
-                    v-for="itemId in game.itemIds"
-                    :key="itemId"
+                    v-for="(itemId, idx) in game.itemIds"
+                    :key="`${itemId}-${idx}`"
                     :path="itemMap[itemId]?.iconPath"
                     :label="itemMap[itemId]?.name"
                     :fallback="String(itemId)"
@@ -2766,8 +2801,8 @@ async function openHiddenRating(url: string) {
               </div>
               <div class="mobile-runes text-runes" v-if="game.augmentIds.length">
                 <span
-                  v-for="augmentId in game.augmentIds.slice(0, 4)"
-                  :key="augmentId"
+                  v-for="(augmentId, idx) in game.augmentIds.slice(0, 4)"
+                  :key="`${augmentId}-${idx}`"
                   :class="augmentRarityClass(augmentId)"
                 >
                   {{ shortAugmentName(augmentId) }}

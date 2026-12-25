@@ -1,12 +1,12 @@
 import { championName } from "../../utils"
-import type { RecentGame } from "../../types"
+import type { ChampionSummaryItem, RecentGame } from "../../types"
 import type { RankRow, StatsPluginDefinition } from "../types"
 import { fmtMonthKey, fmtMonthLabel, pct, wrTone } from "../shared/matchUtils"
 
 function buildTop5Rows(
   ms: RecentGame[],
   label: string,
-  champions: Record<number, { name: string }>,
+  champions: Record<number, ChampionSummaryItem>,
 ): RankRow[] {
   const byHero = new Map<number, { games: number; wins: number; matches: RecentGame[] }>()
   for (const g of ms) {
@@ -22,7 +22,7 @@ function buildTop5Rows(
   const maxGames = top5[0]?.[1].games || 1
   return top5.map(([hid, st], idx) => {
       const wr = st.wins / Math.max(1, st.games)
-      const hName = championName(champions as never, hid)
+      const hName = championName(champions, hid)
       return {
         rank: idx + 1,
         championId: hid,

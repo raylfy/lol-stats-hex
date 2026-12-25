@@ -1,6 +1,6 @@
 import type { RecentGame } from "../../types"
 import type { RankRow, StatsPluginDefinition } from "../types"
-import { getLiveAugmentIdSet } from "../shared/baseline"
+import { canonicalAugmentId, getLiveAugmentIdSet, isHexBaselineLoaded } from "../shared/baseline"
 import { isExcludedRetiredAugment } from "../shared/hexMeta"
 import { fmtShortDateTime, pct, wrTone } from "../shared/matchUtils"
 
@@ -13,6 +13,14 @@ export const retiredAugmentsPlugin: StatsPluginDefinition = {
   order: 110,
   compute(ctx) {
     if (!ctx.allGames.length) return null
+    if (!isHexBaselineLoaded(ctx.baseline)) {
+      return {
+        kicker: "时代眼泪 · 全历史统计（不分版本）",
+        headline: "正在加载现役海克斯池基准数据…",
+        subtitle: "基准加载完成后自动比对绝版海克斯",
+        blocks: [{ type: "notice", text: "正在加载海克斯基准数据，请稍候…", tone: "default" }],
+      }
+    }
     const liveSet = getLiveAugmentIdSet(ctx.baseline)
     const retired = new Map<
       number,
@@ -20,8 +28,12 @@ export const retiredAugmentsPlugin: StatsPluginDefinition = {
     >()
 
     for (const g of ctx.allGames) {
-      for (const aid of g.augmentIds || []) {
-        if (!aid) continue
+      const seenInGame = new Set<number>()
+      for (const rawAid of g.augmentIds || []) {
+        if (!rawAid) continue
+        const aid = canonicalAugmentId(rawAid, ctx.augmentMap, ctx.baseline)
+        if (!aid || seenInGame.has(aid)) continue
+        seenInGame.add(aid)
         if (liveSet.has(String(aid))) continue
         if (isExcludedRetiredAugment(aid, ctx.augmentMap)) continue
         const st = retired.get(aid) || {

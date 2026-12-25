@@ -11,6 +11,8 @@ const props = defineProps<{
 
 const isMaximized = ref(false)
 let unlistenResize: (() => void) | null = null
+let resizeDebounceTimer: number | null = null
+let disposed = false
 
 async function syncMaximized() {
   try {
@@ -49,18 +51,34 @@ async function closeWindow() {
 }
 
 onMounted(async () => {
+  disposed = false
   await syncMaximized()
+  if (disposed) return
   try {
     const win = getCurrentWindow()
-    unlistenResize = await win.onResized(() => {
-      void syncMaximized()
+    const unlisten = await win.onResized(() => {
+      if (resizeDebounceTimer !== null) window.clearTimeout(resizeDebounceTimer)
+      resizeDebounceTimer = window.setTimeout(() => {
+        resizeDebounceTimer = null
+        if (!disposed) void syncMaximized()
+      }, 80)
     })
+    if (disposed) {
+      unlisten()
+      return
+    }
+    unlistenResize = unlisten
   } catch {
     // ignore
   }
 })
 
 onUnmounted(() => {
+  disposed = true
+  if (resizeDebounceTimer !== null) {
+    window.clearTimeout(resizeDebounceTimer)
+    resizeDebounceTimer = null
+  }
   unlistenResize?.()
   unlistenResize = null
 })

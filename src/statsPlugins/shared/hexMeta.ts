@@ -49,7 +49,27 @@ export const HEX_VERSION_META: Record<HexVersionCode, HexVersionMeta> = {
   },
 }
 
-export function classifyHexVersion(gameCreationMs: number): HexVersionCode {
+export function classifyHexVersion(
+  gameCreationMs: number,
+  gameVersion?: string | null,
+): HexVersionCode {
+  if (typeof gameVersion === "string" && gameVersion.trim()) {
+    const match = /^(\d+)\.(\d+)/.exec(gameVersion.trim())
+    if (match) {
+      const major = Number(match[1])
+      const minor = Number(match[2])
+      if (Number.isFinite(major) && Number.isFinite(minor)) {
+        if (major >= 17 && major < 25) return "4.0"
+        if (major === 16 || major === 26) {
+          if (minor >= 21) return "4.0"
+          if (minor >= 12) return "3.0"
+          if (minor >= 3) return "2.0"
+          return "1.0"
+        }
+        if (major === 15 || major === 25) return "1.0"
+      }
+    }
+  }
   if (gameCreationMs >= HEX_VERSION_META["4.0"].startTs) return "4.0"
   if (gameCreationMs >= HEX_VERSION_META["3.0"].startTs) return "3.0"
   if (gameCreationMs >= HEX_VERSION_META["2.0"].startTs) return "2.0"
@@ -212,7 +232,6 @@ const AP_COMPONENT_NAMES = new Set([
   "幽魂面具",
   "命定灰烬",
   "海克斯科技发电机",
-  "耀光",
   "枯萎珠宝",
   "湮灭宝珠",
   "黑暗封印",
@@ -321,6 +340,8 @@ const BOOT_CANON_MAP: Record<number, number> = {
 
 const DIRECT_ITEM_CANON: Record<number, number> = {
   223084: 3084,
+  323084: 3084,
+  773084: 3084,
   222051: 2051,
   223112: 3112,
   223177: 3177,
@@ -328,19 +349,32 @@ const DIRECT_ITEM_CANON: Record<number, number> = {
   4010: 8010,
   228010: 8010,
   224010: 8010,
+  328010: 8010,
+  778010: 8010,
   223036: 3036,
+  323036: 3036,
   773036: 3036,
   223033: 3033,
+  323033: 3033,
   773033: 3033,
   223302: 3302,
+  323302: 3302,
+  773302: 3302,
   226695: 6695,
+  326695: 6695,
   776695: 6695,
   223135: 3135,
+  323135: 3135,
   773135: 3135,
   223137: 3137,
+  323137: 3137,
+  773137: 3137,
   223071: 3071,
+  323071: 3071,
   773071: 3071,
   228020: 8020,
+  328020: 8020,
+  778020: 8020,
   323003: 3003,
   223040: 3040,
   323040: 3040,
@@ -355,7 +389,7 @@ const DIRECT_ITEM_CANON: Record<number, number> = {
   323121: 3121,
 }
 
-export const HEARTSTEEL_IDS = new Set([3084, 223084])
+export const HEARTSTEEL_IDS = new Set([3084, 223084, 323084, 773084])
 export const AUG_ARCHMAGE = 2087
 export const AUG_TERRAIN = 2129
 export const ASHE_CD_AUGS = new Set([
@@ -429,9 +463,11 @@ export function isCompletedItem(
   itemId: number,
   itemMap: Record<number, GameAssetEntry>,
 ): boolean {
-  if (!itemId || itemId <= 0 || NON_COMPLETED_IDS.has(itemId)) return false
-  if (isBootItem(itemId, itemMap)) return false
-  const entry = itemMap[itemId]
+  if (!itemId || itemId <= 0) return false
+  const canon = canonicalItemId(itemId)
+  if (NON_COMPLETED_IDS.has(itemId) || NON_COMPLETED_IDS.has(canon)) return false
+  if (isBootItem(itemId, itemMap) || (canon !== itemId && isBootItem(canon, itemMap))) return false
+  const entry = itemMap[itemId] || itemMap[canon]
   const name = (entry?.name || "").trim()
   if (name) {
     if (name.startsWith("#") || name.startsWith("Item_") || name.includes("<")) {
@@ -439,7 +475,12 @@ export function isCompletedItem(
     }
     if (EXCLUDE_ITEM_KEYWORDS.some((kw) => name.includes(kw))) return false
   }
-  if (EXTRA_COMPLETED_IDS.has(itemId) || GUARDIAN_ITEM_IDS.has(itemId)) {
+  if (
+    EXTRA_COMPLETED_IDS.has(itemId) ||
+    EXTRA_COMPLETED_IDS.has(canon) ||
+    GUARDIAN_ITEM_IDS.has(itemId) ||
+    GUARDIAN_ITEM_IDS.has(canon)
+  ) {
     return true
   }
   const price = entry?.priceTotal || entry?.price || 0
@@ -563,7 +604,7 @@ export function matchHeroRole(
       }
       if (!hasAs) return "丢子 / 远程法师"
     }
-    return "ADC"
+    return base
   }
   return base
 }

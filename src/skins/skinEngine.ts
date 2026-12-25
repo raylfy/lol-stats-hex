@@ -9,6 +9,7 @@ import { applyTheme } from "../theme"
 import { DARK_MODE_ENABLED_KEY, readBooleanSetting } from "../toolSettings"
 import { BUILTIN_SKINS } from "./builtinSkins"
 import type { SkinPackManifest, WallpaperConfig } from "./types"
+export { shouldPauseDynamicWallpaper } from "./wallpaperPlayback"
 
 const ACTIVE_SKIN_KEY = "lol-stats.appearance.skin-id.v1"
 const WALLPAPER_CONFIG_KEY = "lol-stats.appearance.wallpaper.v1"
@@ -24,6 +25,7 @@ const DEFAULT_WALLPAPER_CONFIG: WallpaperConfig = {
   blurPx: 2,
   surfaceGlass: 0.8,
   scrim: 0.34,
+  pauseOnInactive: true,
   customWorkshopDir: "",
 }
 
@@ -35,15 +37,69 @@ function loadSavedSkinId(): string {
   }
 }
 
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+const SAFE_CSS_COLOR_RE =
+  /^(?:#[0-9a-f]{3,8}|(?:rgb|rgba|hsl|hsla)\(\s*[\d.\s%,/-]+\)|transparent|inherit|currentcolor|[a-z]{3,24})$/i
+const SAFE_CSS_LENGTH_RE = /^\d+(?:\.\d+)?(?:px|rem|em|%)$/i
+const BUILTIN_SKIN_ID_SET = new Set(BUILTIN_SKINS.map((s) => s.id))
+
+function sanitizeCssColor(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 80) return fallback
+  if (/[;{}<>\\]|url\(|expression\(|@import/i.test(trimmed)) return fallback
+  return SAFE_CSS_COLOR_RE.test(trimmed) ? trimmed : fallback
+}
+
+function sanitizeCssLength(value: unknown, fallback: string): string {
+  if (typeof value !== "string") return fallback
+  const trimmed = value.trim()
+  return SAFE_CSS_LENGTH_RE.test(trimmed) ? trimmed : fallback
+}
+
+function sanitizeCustomCss(raw: unknown): string {
+  if (typeof raw !== "string") return ""
+  const trimmed = raw.trim()
+  if (!trimmed) return ""
+  return trimmed
+    .slice(0, 16_384)
+    .replace(/<\/style/gi, "/* blocked */")
+    .replace(/@import\b[^;]*;?/gi, "/* blocked-import */")
+    .replace(/url\s*\([^)]*\)/gi, "none")
+    .replace(/expression\s*\([^)]*\)/gi, "none")
+    .replace(/(?:behavior|-moz-binding)\s*:[^;{}]+;?/gi, "")
+}
+
 function loadSavedWallpaperConfig(): WallpaperConfig {
   try {
     const raw = localStorage.getItem(WALLPAPER_CONFIG_KEY)
     if (!raw) return { ...DEFAULT_WALLPAPER_CONFIG }
     const parsed = JSON.parse(raw)
     if (!parsed || typeof parsed !== "object") return { ...DEFAULT_WALLPAPER_CONFIG }
+    const sourceType =
+      parsed.sourceType === "steam" || parsed.sourceType === "local" ? parsed.sourceType : "none"
     return {
       ...DEFAULT_WALLPAPER_CONFIG,
-      ...parsed,
+      enabled: Boolean(parsed.enabled),
+      sourceType,
+      steamId: typeof parsed.steamId === "string" ? parsed.steamId : undefined,
+      title: typeof parsed.title === "string" ? parsed.title : undefined,
+      filePath: typeof parsed.filePath === "string" ? parsed.filePath : "",
+      playableKind: parsed.playableKind === "video" ? "video" : "image",
+      opacity: clampNumber(parsed.opacity, DEFAULT_WALLPAPER_CONFIG.opacity, 0, 1),
+      blurPx: Math.round(clampNumber(parsed.blurPx, DEFAULT_WALLPAPER_CONFIG.blurPx, 0, 32)),
+      surfaceGlass: clampNumber(parsed.surfaceGlass, DEFAULT_WALLPAPER_CONFIG.surfaceGlass, 0.2, 1),
+      scrim: clampNumber(parsed.scrim, DEFAULT_WALLPAPER_CONFIG.scrim, 0, 1),
+      pauseOnInactive:
+        parsed.pauseOnInactive === undefined
+          ? DEFAULT_WALLPAPER_CONFIG.pauseOnInactive
+          : Boolean(parsed.pauseOnInactive),
+      customWorkshopDir: typeof parsed.customWorkshopDir === "string" ? parsed.customWorkshopDir : "",
       // mediaUrl 含会话 token，启动后通过 registerWallpaperFile 重新签发
       mediaUrl: "",
     }
@@ -60,14 +116,30 @@ function persistSkinId(id: string) {
   }
 }
 
-function persistWallpaperConfig(cfg: WallpaperConfig) {
-  try {
-    localStorage.setItem(
-      WALLPAPER_CONFIG_KEY,
-      JSON.stringify({ ...cfg, mediaUrl: "" }),
-    )
-  } catch {
-    // 忽略存储异常
+let wallpaperPersistTimer: number | null = null
+let lastInjectedCssKey = ""
+let lastInjectedSkinRef: SkinPackManifest | null = null
+
+function persistWallpaperConfig(cfg: WallpaperConfig, debounce = false) {
+  const write = () => {
+    wallpaperPersistTimer = null
+    try {
+      localStorage.setItem(
+        WALLPAPER_CONFIG_KEY,
+        JSON.stringify({ ...cfg, mediaUrl: "" }),
+      )
+    } catch {
+      // 忽略存储异常
+    }
+  }
+  if (wallpaperPersistTimer !== null) {
+    window.clearTimeout(wallpaperPersistTimer)
+    wallpaperPersistTimer = null
+  }
+  if (debounce) {
+    wallpaperPersistTimer = window.setTimeout(write, 200)
+  } else {
+    write()
   }
 }
 
@@ -90,39 +162,80 @@ export function parseSkinManifest(rawJson: string): SkinPackManifest {
     throw new Error("皮肤包根节点必须是 JSON 对象")
   }
   const base = parsed.mode === "light" ? BUILTIN_SKINS[2] : BUILTIN_SKINS[1]
-  const id = String(parsed.id || "").trim() || `custom-${Date.now()}`
-  const name = String(parsed.name || id).trim()
-  const mode: "light" | "dark" = parsed.mode === "light" ? "light" : "dark"
-  const tokens = {
-    ...base.tokens,
-    ...(parsed.tokens && typeof parsed.tokens === "object" ? parsed.tokens : {}),
+  const rawId = String(parsed.id || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 64)
+  let id = rawId.length >= 2 ? rawId : `custom-${Date.now()}`
+  if (BUILTIN_SKIN_ID_SET.has(id)) {
+    id = `custom-${id}`.slice(0, 64)
   }
+  const name = String(parsed.name || id).trim().slice(0, 80) || id
+  const mode: "light" | "dark" = parsed.mode === "light" ? "light" : "dark"
+  const rawTokens =
+    parsed.tokens && typeof parsed.tokens === "object"
+      ? (parsed.tokens as Record<string, unknown>)
+      : {}
+  const tokens = {
+    bg: sanitizeCssColor(rawTokens.bg, base.tokens.bg),
+    sidebar: sanitizeCssColor(rawTokens.sidebar, base.tokens.sidebar),
+    surface: sanitizeCssColor(rawTokens.surface, base.tokens.surface),
+    surfaceMuted: sanitizeCssColor(rawTokens.surfaceMuted, base.tokens.surfaceMuted),
+    surfaceHover: sanitizeCssColor(rawTokens.surfaceHover, base.tokens.surfaceHover),
+    border: sanitizeCssColor(rawTokens.border, base.tokens.border),
+    borderStrong: sanitizeCssColor(rawTokens.borderStrong, base.tokens.borderStrong),
+    text: sanitizeCssColor(rawTokens.text, base.tokens.text),
+    textSecondary: sanitizeCssColor(rawTokens.textSecondary, base.tokens.textSecondary),
+    textMuted: sanitizeCssColor(rawTokens.textMuted, base.tokens.textMuted),
+    accent: sanitizeCssColor(rawTokens.accent, base.tokens.accent),
+    accentHover: sanitizeCssColor(rawTokens.accentHover, base.tokens.accentHover),
+    accentFg: sanitizeCssColor(rawTokens.accentFg, base.tokens.accentFg),
+    prismA: sanitizeCssColor(rawTokens.prismA, base.tokens.prismA),
+    prismB: sanitizeCssColor(rawTokens.prismB, base.tokens.prismB),
+    prismC: sanitizeCssColor(rawTokens.prismC, base.tokens.prismC),
+    prismD: sanitizeCssColor(rawTokens.prismD, base.tokens.prismD),
+    radius: sanitizeCssLength(rawTokens.radius, base.tokens.radius),
+    blurPx: Math.round(clampNumber(rawTokens.blurPx, base.tokens.blurPx, 0, 32)),
+  }
+  const rawEffects =
+    parsed.effects && typeof parsed.effects === "object"
+      ? (parsed.effects as Record<string, unknown>)
+      : {}
   const effects = {
-    ...base.effects,
-    ...(parsed.effects && typeof parsed.effects === "object" ? parsed.effects : {}),
+    ambientAura:
+      rawEffects.ambientAura === undefined ? base.effects.ambientAura : Boolean(rawEffects.ambientAura),
+    prismRim:
+      rawEffects.prismRim === undefined ? base.effects.prismRim : Boolean(rawEffects.prismRim),
+    clickRipple:
+      rawEffects.clickRipple === undefined ? base.effects.clickRipple : Boolean(rawEffects.clickRipple),
+    cardSheen:
+      rawEffects.cardSheen === undefined ? base.effects.cardSheen : Boolean(rawEffects.cardSheen),
   }
   const previewColors: [string, string, string, string] =
     Array.isArray(parsed.previewColors) && parsed.previewColors.length >= 4
       ? [
-          String(parsed.previewColors[0]),
-          String(parsed.previewColors[1]),
-          String(parsed.previewColors[2]),
-          String(parsed.previewColors[3]),
+          sanitizeCssColor(parsed.previewColors[0], tokens.bg),
+          sanitizeCssColor(parsed.previewColors[1], tokens.surface),
+          sanitizeCssColor(parsed.previewColors[2], tokens.accent),
+          sanitizeCssColor(parsed.previewColors[3], tokens.prismB),
         ]
       : [tokens.bg, tokens.surface, tokens.accent, tokens.prismB]
 
   return {
     id,
     name,
-    author: String(parsed.author || "自定义作者").trim(),
-    version: String(parsed.version || "1.0.0").trim(),
-    description: String(parsed.description || "自定义皮肤包").trim(),
+    author: String(parsed.author || "自定义作者").trim().slice(0, 64),
+    version: String(parsed.version || "1.0.0").trim().slice(0, 32),
+    description: String(parsed.description || "自定义皮肤包").trim().slice(0, 240),
     mode,
     builtin: false,
     previewColors,
     tokens,
     effects,
-    customCss: typeof parsed.customCss === "string" ? parsed.customCss : "",
+    customCss: sanitizeCustomCss(parsed.customCss),
   }
 }
 
@@ -143,12 +256,14 @@ function hexToRgbTuple(color: string, fallback: string): string {
   return `${r}, ${g}, ${b}`
 }
 
-function buildSkinCss(skin: SkinPackManifest, wp: WallpaperConfig): string {
+function applyDynamicSurfaceVars(skin: SkinPackManifest, wp: WallpaperConfig) {
   const t = skin.tokens
   const hasWp = wp.enabled && Boolean(wp.mediaUrl)
-  const glassAlpha = hasWp ? Math.max(0.45, Math.min(0.96, wp.surfaceGlass)) : 1
-  const sidebarAlpha = hasWp ? Math.max(0.42, Math.min(0.95, wp.surfaceGlass - 0.04)) : 1
-  const mutedAlpha = hasWp ? Math.max(0.38, Math.min(0.92, wp.surfaceGlass - 0.08)) : 1
+  const surfaceGlass = clampNumber(wp.surfaceGlass, DEFAULT_WALLPAPER_CONFIG.surfaceGlass, 0.2, 1)
+  const opacity = clampNumber(wp.opacity, DEFAULT_WALLPAPER_CONFIG.opacity, 0, 1)
+  const glassAlpha = hasWp ? Math.max(0.45, Math.min(0.96, surfaceGlass)) : 1
+  const sidebarAlpha = hasWp ? Math.max(0.42, Math.min(0.95, surfaceGlass - 0.04)) : 1
+  const mutedAlpha = hasWp ? Math.max(0.38, Math.min(0.92, surfaceGlass - 0.08)) : 1
 
   const bgRgb = hexToRgbTuple(t.bg, skin.mode === "dark" ? "11, 11, 14" : "244, 247, 251")
   const sideRgb = hexToRgbTuple(t.sidebar, skin.mode === "dark" ? "9, 9, 11" : "232, 238, 246")
@@ -158,11 +273,32 @@ function buildSkinCss(skin: SkinPackManifest, wp: WallpaperConfig): string {
   const surfaceBg = hasWp ? `rgba(${surfRgb}, ${glassAlpha.toFixed(2)})` : t.surface
   const sidebarBg = hasWp ? `rgba(${sideRgb}, ${sidebarAlpha.toFixed(2)})` : t.sidebar
   const mutedBg = hasWp ? `rgba(${mutedRgb}, ${mutedAlpha.toFixed(2)})` : t.surfaceMuted
-  const appBg = hasWp ? `rgba(${bgRgb}, ${(Math.max(0.08, 1 - wp.opacity)).toFixed(2)})` : t.bg
+  const appBg = hasWp ? `rgba(${bgRgb}, ${Math.max(0.08, 1 - opacity).toFixed(2)})` : t.bg
   const titlebarBg = hasWp
-    ? `rgba(${sideRgb}, ${(Math.max(0.24, Math.min(0.62, (1 - wp.opacity) * 0.85 + 0.18))).toFixed(2)})`
+    ? `rgba(${sideRgb}, ${Math.max(0.24, Math.min(0.62, (1 - opacity) * 0.85 + 0.18)).toFixed(2)})`
     : t.bg
   const stickyBg = `rgba(${surfRgb}, ${hasWp ? Math.min(0.92, glassAlpha + 0.08).toFixed(2) : "0.94"})`
+  const rowAlpha = hasWp ? glassAlpha.toFixed(2) : "0.96"
+
+  const root = document.documentElement.style
+  root.setProperty("--lol-skin-surface", surfaceBg)
+  root.setProperty("--lol-skin-sidebar", sidebarBg)
+  root.setProperty("--lol-skin-muted", mutedBg)
+  root.setProperty("--lol-skin-app-bg", appBg)
+  root.setProperty("--lol-skin-titlebar-bg", titlebarBg)
+  root.setProperty("--lol-skin-sticky-bg", stickyBg)
+  root.setProperty("--lol-skin-row-alpha", rowAlpha)
+  root.setProperty("--lol-skin-blur", hasWp ? `${t.blurPx}px` : "0px")
+}
+
+function buildSkinCss(skin: SkinPackManifest, hasWp: boolean): string {
+  const t = skin.tokens
+  const surfaceBg = "var(--lol-skin-surface)"
+  const sidebarBg = "var(--lol-skin-sidebar)"
+  const mutedBg = "var(--lol-skin-muted)"
+  const appBg = "var(--lol-skin-app-bg)"
+  const titlebarBg = "var(--lol-skin-titlebar-bg)"
+  const stickyBg = "var(--lol-skin-sticky-bg)"
   const sheen = skin.effects.cardSheen
     ? `inset 0 1px 0 ${skin.mode === "dark" ? "rgba(255,255,255,0.12)" : "rgba(255,255,255,0.92)"}`
     : "none"
@@ -183,9 +319,6 @@ function buildSkinCss(skin: SkinPackManifest, wp: WallpaperConfig): string {
   const baseVars = `
 :root {
   --lol-skin-bg: ${t.bg};
-  --lol-skin-sidebar: ${sidebarBg};
-  --lol-skin-surface: ${surfaceBg};
-  --lol-skin-muted: ${mutedBg};
   --lol-skin-hover: ${t.surfaceHover};
   --lol-skin-border: ${t.border};
   --lol-skin-border-strong: ${t.borderStrong};
@@ -200,7 +333,6 @@ function buildSkinCss(skin: SkinPackManifest, wp: WallpaperConfig): string {
   --lol-prism-c: ${t.prismC};
   --lol-prism-d: ${t.prismD};
   --lol-skin-radius: ${t.radius};
-  --lol-skin-blur: ${hasWp ? `${t.blurPx}px` : "0px"};
 }
 `
 
@@ -261,10 +393,10 @@ html[data-lol-skin="${skin.id}"] .plugin-card .card-accent-bar {
 
   const winRowBg = isDark
     ? `linear-gradient(90deg, rgba(59, 130, 246, 0.2) 0%, rgba(37, 99, 235, 0.1) 42%, ${surfaceBg} 100%)`
-    : `linear-gradient(90deg, rgba(235, 245, 255, ${hasWp ? glassAlpha.toFixed(2) : "0.96"}) 0%, rgba(242, 248, 255, ${hasWp ? glassAlpha.toFixed(2) : "0.96"}) 100%)`
+    : `linear-gradient(90deg, rgba(235, 245, 255, var(--lol-skin-row-alpha, 0.96)) 0%, rgba(242, 248, 255, var(--lol-skin-row-alpha, 0.96)) 100%)`
   const loseRowBg = isDark
     ? `linear-gradient(90deg, rgba(239, 68, 68, 0.2) 0%, rgba(185, 28, 28, 0.1) 42%, ${surfaceBg} 100%)`
-    : `linear-gradient(90deg, rgba(255, 240, 241, ${hasWp ? glassAlpha.toFixed(2) : "0.96"}) 0%, rgba(255, 245, 246, ${hasWp ? glassAlpha.toFixed(2) : "0.96"}) 100%)`
+    : `linear-gradient(90deg, rgba(255, 240, 241, var(--lol-skin-row-alpha, 0.96)) 0%, rgba(255, 245, 246, var(--lol-skin-row-alpha, 0.96)) 100%)`
   const modalWinRowBg = isDark
     ? `linear-gradient(90deg, color-mix(in srgb, #3b82f6 24%, ${t.surface}) 0%, color-mix(in srgb, #2563eb 10%, ${t.surface}) 45%, ${t.surface} 100%)`
     : `#eef6ff`
@@ -1083,6 +1215,7 @@ export function applyActiveAppearance() {
   root.dataset.lolSkin = skin.id
   root.dataset.skinMode = skin.mode
   root.dataset.hasWallpaper = hasWp ? "true" : "false"
+  applyDynamicSurfaceVars(skin, wp)
 
   // 原版玉青遵循原版 darkreader 开关；自带原生深/浅皮肤包时关闭 darkreader 避免二次反色
   if (skin.id === "jade-classic") {
@@ -1097,7 +1230,13 @@ export function applyActiveAppearance() {
     el.id = STYLE_EL_ID
     document.head.appendChild(el)
   }
-  el.textContent = buildSkinCss(skin, wp)
+  const cssKey = `${skin.id}|${hasWp ? 1 : 0}`
+  if (el.textContent && lastInjectedCssKey === cssKey && lastInjectedSkinRef === skin) {
+    return
+  }
+  lastInjectedCssKey = cssKey
+  lastInjectedSkinRef = skin
+  el.textContent = buildSkinCss(skin, hasWp)
 }
 
 export function selectSkin(id: string) {
@@ -1107,9 +1246,26 @@ export function selectSkin(id: string) {
 }
 
 export function updateWallpaperConfig(patch: Partial<WallpaperConfig>) {
-  wallpaperConfig.value = { ...wallpaperConfig.value, ...patch }
-  persistWallpaperConfig(wallpaperConfig.value)
-  applyActiveAppearance()
+  const next: WallpaperConfig = {
+    ...wallpaperConfig.value,
+    ...patch,
+  }
+  next.opacity = clampNumber(next.opacity, DEFAULT_WALLPAPER_CONFIG.opacity, 0, 1)
+  next.blurPx = Math.round(clampNumber(next.blurPx, DEFAULT_WALLPAPER_CONFIG.blurPx, 0, 32))
+  next.surfaceGlass = clampNumber(next.surfaceGlass, DEFAULT_WALLPAPER_CONFIG.surfaceGlass, 0.2, 1)
+  next.scrim = clampNumber(next.scrim, DEFAULT_WALLPAPER_CONFIG.scrim, 0, 1)
+  next.pauseOnInactive = Boolean(next.pauseOnInactive)
+  wallpaperConfig.value = next
+
+  const patchKeys = Object.keys(patch)
+  const isSliderOnly =
+    patchKeys.length > 0 &&
+    patchKeys.every((k) => k === "opacity" || k === "blurPx" || k === "surfaceGlass" || k === "scrim")
+  const isPlaybackOnly = patchKeys.length > 0 && patchKeys.every((k) => k === "pauseOnInactive")
+  persistWallpaperConfig(next, isSliderOnly)
+  if (!isPlaybackOnly) {
+    applyActiveAppearance()
+  }
 }
 
 export async function reloadCustomSkins() {

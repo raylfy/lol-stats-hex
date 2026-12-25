@@ -40,7 +40,18 @@ window.addEventListener(
   { capture: true },
 );
 
-applyTheme(readBooleanSetting(DARK_MODE_ENABLED_KEY));
+const initialSkinId = (() => {
+  try {
+    return localStorage.getItem("lol-stats.appearance.skin-id.v1") || "obsidian-prism-dark";
+  } catch {
+    return "obsidian-prism-dark";
+  }
+})();
+if (initialSkinId === "jade-classic") {
+  applyTheme(readBooleanSetting(DARK_MODE_ENABLED_KEY));
+} else {
+  applyTheme(false);
+}
 const app = createApp(App);
 installFrontendLogging(app);
 app.mount("#app");

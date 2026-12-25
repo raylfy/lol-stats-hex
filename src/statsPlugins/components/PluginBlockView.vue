@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from "vue"
+import { onBeforeUnmount, reactive, ref, watch } from "vue"
 import { HERO_ROLE_OPTIONS } from "../../heroRoleOverrides"
 import type { ChampionSummaryItem, GameAssetEntry } from "../../types"
 import AssetIcon from "../../components/AssetIcon.vue"
@@ -79,18 +79,26 @@ function selectCarryAvgRoles() {
   emit("updateAvgConversionRoles", [...CARRY_ROLE_LABELS])
 }
 
+let activeDragCleanup: (() => void) | null = null
+
 function handleDocumentClick() {
   if (openRoleMenuIdx.value !== null) {
     openRoleMenuIdx.value = null
   }
 }
 
-onMounted(() => {
-  document.addEventListener("click", handleDocumentClick)
+watch(openRoleMenuIdx, (next, prev) => {
+  if (next !== null && prev === null) {
+    document.addEventListener("click", handleDocumentClick)
+  } else if (next === null && prev !== null) {
+    document.removeEventListener("click", handleDocumentClick)
+  }
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener("click", handleDocumentClick)
+  activeDragCleanup?.()
+  activeDragCleanup = null
 })
 
 function toneClass(tone?: string) {
@@ -119,6 +127,7 @@ function augmentVariant(
 function startDragScroll(event: MouseEvent) {
   const el = event.currentTarget as HTMLElement | null
   if (!el || event.button !== 0) return
+  activeDragCleanup?.()
   const startX = event.pageX
   const startScroll = el.scrollLeft
   let moved = false
@@ -128,10 +137,25 @@ function startDragScroll(event: MouseEvent) {
     if (Math.abs(dx) > 4) moved = true
     if (moved) el.scrollLeft = startScroll - dx
   }
-  const onUp = () => {
+  const cleanup = () => {
     window.removeEventListener("mousemove", onMove)
     window.removeEventListener("mouseup", onUp)
+    if (activeDragCleanup === cleanup) activeDragCleanup = null
   }
+  const onUp = () => {
+    cleanup()
+    if (moved) {
+      const suppressClick = (e: MouseEvent) => {
+        e.preventDefault()
+        e.stopPropagation()
+      }
+      el.addEventListener("click", suppressClick, { capture: true, once: true })
+      window.setTimeout(() => {
+        el.removeEventListener("click", suppressClick, { capture: true })
+      }, 0)
+    }
+  }
+  activeDragCleanup = cleanup
   window.addEventListener("mousemove", onMove)
   window.addEventListener("mouseup", onUp)
 }
@@ -310,8 +334,8 @@ function onWheelScroll(event: WheelEvent) {
             <div v-if="row.extraAugmentIds?.length" class="pb-extra-group">
               <span class="pb-extra-tag">海克斯</span>
               <AssetIcon
-                v-for="aid in row.extraAugmentIds"
-                :key="`aug-${aid}`"
+                v-for="(aid, ai) in row.extraAugmentIds"
+                :key="`aug-${aid}-${ai}`"
                 :path="props.augmentMap[aid]?.iconPath"
                 :label="props.augmentMap[aid]?.name || `#${aid}`"
                 :fallback="'海'"
@@ -564,8 +588,8 @@ function onWheelScroll(event: WheelEvent) {
       <div class="pb-pair-row">
         <div class="pb-pair-icons">
           <AssetIcon
-            v-for="iid in item.itemIds"
-            :key="iid"
+            v-for="(iid, ii) in item.itemIds"
+            :key="`pair-${iid}-${ii}`"
             :path="props.itemMap[iid]?.iconPath"
             :label="props.itemMap[iid]?.name"
             :fallback="String(iid)"

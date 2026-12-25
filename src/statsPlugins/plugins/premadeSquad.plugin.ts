@@ -1,6 +1,7 @@
 import { championName } from "../../utils"
 import type { RecentGame } from "../../types"
 import type { PluginBlock, RankRow, StatsPluginDefinition } from "../types"
+import { baselineAugmentName } from "../shared/baseline"
 import { collectSquadAnalysis, pct, wrTone } from "../shared/matchUtils"
 
 export const premadeSquadPlugin: StatsPluginDefinition = {
@@ -88,8 +89,11 @@ export const premadeSquadPlugin: StatsPluginDefinition = {
     const selfSortedH = Object.entries(sq.memberHero.__self__ || {})
       .map(([hid, st]) => ({ championId: Number(hid), ...st }))
       .sort((a, b) => b.games - a.games || b.wins - a.wins)
-    const selfGames = ctx.games.length
-    const selfWins = ctx.games.reduce((s, g) => s + (g.win ? 1 : 0), 0)
+    const selfGames = sq.scopedToParty ? sq.partyGames.length : ctx.games.length
+    const selfWins = sq.scopedToParty
+      ? partyW
+      : ctx.games.reduce((s, g) => s + (g.win ? 1 : 0), 0)
+    const selfScopeLabel = sq.scopedToParty ? "同车" : "共"
     const selfWr = selfWins / Math.max(1, selfGames)
     const selfTop3Text = selfSortedH
       .slice(0, 3)
@@ -99,14 +103,14 @@ export const premadeSquadPlugin: StatsPluginDefinition = {
       rank: 1,
       championId: selfSortedH[0]?.championId,
       title: sq.memberNames.__self__ || "你",
-      subtitle: `共 ${selfGames} 局 · 最爱用：${selfTop3Text || "—"}`,
+      subtitle: `${selfScopeLabel} ${selfGames} 局 · 最爱用：${selfTop3Text || "—"}`,
       value: pct(selfWr),
       valueSub: "点看前 10 英雄 ›",
       tone: wrTone(selfWr),
       action: {
         drilldown: {
           title: `${sq.memberNames.__self__ || "你"} · 最爱用的前 10 个英雄`,
-          subtitle: `共 ${selfGames} 局 · 胜率 ${pct(selfWr)}（点击任意英雄查看具体对局）`,
+          subtitle: `${selfScopeLabel} ${selfGames} 局 · 胜率 ${pct(selfWr)}（点击任意英雄查看具体对局）`,
           friendTopHeroes: {
             friendName: sq.memberNames.__self__ || "你",
             totalGames: selfGames,
@@ -174,7 +178,7 @@ export const premadeSquadPlugin: StatsPluginDefinition = {
     }
 
     const heroMemberTabs = sq.activeMembers.map((mid) => {
-      const cands: RankRow[] = []
+      const cands: { lead: number; row: RankRow }[] = []
       for (const [hid, plist] of heroPlayersMap.entries()) {
         const mine = plist.find((x) => x.mid === mid && x.games >= 10)
         if (!mine) continue
@@ -187,29 +191,32 @@ export const premadeSquadPlugin: StatsPluginDefinition = {
         if (lead > 0.001) {
           const nm = championName(ctx.champions, hid)
           cands.push({
-            championId: hid,
-            title: nm,
-            subtitle: `本人 ${pct(mine.wr)} (${mine.games}局) vs 其余成员 ${pct(othWr)} (${othG}局)`,
-            value: `+${(lead * 100).toFixed(1)}%`,
-            valueSub: "领先胜率",
-            tone: "green",
-            action: {
-              drilldown: {
-                title: `${sq.memberNames[mid]} · ${nm}（${mine.games} 局）`,
-                matches: mine.matches,
+            lead,
+            row: {
+              championId: hid,
+              title: nm,
+              subtitle: `本人 ${pct(mine.wr)} (${mine.games}局) vs 其余成员 ${pct(othWr)} (${othG}局)`,
+              value: `+${(lead * 100).toFixed(1)}%`,
+              valueSub: "领先胜率",
+              tone: "green",
+              action: {
+                drilldown: {
+                  title: `${sq.memberNames[mid]} · ${nm}（${mine.games} 局）`,
+                  matches: mine.matches,
+                },
               },
             },
           })
         }
       }
-      cands.sort((a, b) => parseFloat(b.value) - parseFloat(a.value))
+      cands.sort((a, b) => b.lead - a.lead)
       return {
         key: mid,
         label: sq.memberNames[mid] || mid,
         blocks: [
           {
             type: "rankList" as const,
-            rows: cands.slice(0, 5).map((r, i) => ({ ...r, rank: i + 1 })),
+            rows: cands.slice(0, 5).map(({ row }, i) => ({ ...row, rank: i + 1 })),
             emptyText: "暂无玩过 ≥10 局且胜率领先其余成员的英雄",
           },
         ],
@@ -238,7 +245,7 @@ export const premadeSquadPlugin: StatsPluginDefinition = {
     }
 
     const augMemberTabs = sq.activeMembers.map((mid) => {
-      const cands: RankRow[] = []
+      const cands: { lead: number; row: RankRow }[] = []
       for (const [aid, plist] of augPlayersMap.entries()) {
         const mine = plist.find((x) => x.mid === mid && x.games >= 10)
         if (!mine) continue
@@ -249,31 +256,34 @@ export const premadeSquadPlugin: StatsPluginDefinition = {
         const othWr = othW / othG
         const lead = mine.wr - othWr
         if (lead > 0.001) {
-          const nm = ctx.augmentMap[aid]?.name || `海克斯#${aid}`
+          const nm = ctx.augmentMap[aid]?.name || baselineAugmentName(aid, ctx.baseline) || `海克斯#${aid}`
           cands.push({
-            augmentId: aid,
-            title: nm,
-            subtitle: `本人 ${pct(mine.wr)} (${mine.games}次) vs 其余成员 ${pct(othWr)} (${othG}次)`,
-            value: `+${(lead * 100).toFixed(1)}%`,
-            valueSub: "领先胜率",
-            tone: "purple",
-            action: {
-              drilldown: {
-                title: `${sq.memberNames[mid]} · 海克斯「${nm}」（${mine.games} 局）`,
-                matches: mine.matches,
+            lead,
+            row: {
+              augmentId: aid,
+              title: nm,
+              subtitle: `本人 ${pct(mine.wr)} (${mine.games}次) vs 其余成员 ${pct(othWr)} (${othG}次)`,
+              value: `+${(lead * 100).toFixed(1)}%`,
+              valueSub: "领先胜率",
+              tone: "purple",
+              action: {
+                drilldown: {
+                  title: `${sq.memberNames[mid]} · 海克斯「${nm}」（${mine.games} 局）`,
+                  matches: mine.matches,
+                },
               },
             },
           })
         }
       }
-      cands.sort((a, b) => parseFloat(b.value) - parseFloat(a.value))
+      cands.sort((a, b) => b.lead - a.lead)
       return {
         key: mid,
         label: sq.memberNames[mid] || mid,
         blocks: [
           {
             type: "rankList" as const,
-            rows: cands.slice(0, 5).map((r, i) => ({ ...r, rank: i + 1 })),
+            rows: cands.slice(0, 5).map(({ row }, i) => ({ ...row, rank: i + 1 })),
             emptyText: "暂无拿过 ≥10 次且胜率领先其余成员的海克斯",
           },
         ],

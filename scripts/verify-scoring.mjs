@@ -15,6 +15,11 @@ const bundle = await build({
       'export { calculateOfficialRating, calculateOutputRating, globalRatingTitle } from "./src/scoring.ts"',
       'export { buildChampionProfiles, buildPlayerProfile } from "./src/playerProfile.ts"',
       'export { buildGameTitleSet, titleRuleNames } from "./src/titles.ts"',
+      'export { setHeroRoleOverride, clearAllHeroRoleOverrides } from "./src/heroRoleOverrides.ts"',
+      'export { classifyHexVersion, countApItems } from "./src/statsPlugins/shared/hexMeta.ts"',
+      'export { canonicalAugmentId } from "./src/statsPlugins/shared/baseline.ts"',
+      'export { shouldPauseDynamicWallpaper } from "./src/skins/wallpaperPlayback.ts"',
+      'export { computeFriendOutperformsFavHeroes } from "./src/statsPlugins/plugins/friendHeroOutperform.plugin.ts"',
     ].join("\n"),
     resolveDir: rootDir,
     sourcefile: "scoring-verification.ts",
@@ -38,6 +43,13 @@ const {
   buildGameTitleSet,
   titleRuleNames,
   globalRatingTitle,
+  setHeroRoleOverride,
+  clearAllHeroRoleOverrides,
+  classifyHexVersion,
+  countApItems,
+  canonicalAugmentId,
+  shouldPauseDynamicWallpaper,
+  computeFriendOutperformsFavHeroes,
 } = verificationModule.exports
 
 function sampleGame(loserTowerKills, loserFirstTowerTimeSeconds, overrides = {}) {
@@ -328,5 +340,130 @@ const playerProfile = buildPlayerProfile([formalGame], supportContext, profileOp
 const championProfile = buildChampionProfiles([formalGame], supportContext, profileOptions)[0]
 assert.equal(playerProfile.overallScore, supportOfficialRating.score)
 assert.equal(championProfile.averageScore, supportOfficialRating.score)
+
+// 英雄定位覆写应立即失效评分缓存，而非继续返回旧角色结果。
+clearAllHeroRoleOverrides()
+const roleOverrideGame = sampleGame(2, 15 * 60, { gameId: 9001, championId: 1, gameDuration: 20 * 60 })
+const beforeOverride = calculateOutputRating(roleOverrideGame, outputContext)
+assert.equal(beforeOverride.role.role, "adc")
+setHeroRoleOverride(1, "tank")
+const afterOverride = calculateOutputRating(roleOverrideGame, outputContext)
+assert.equal(afterOverride.role.role, "tank")
+clearAllHeroRoleOverrides()
+const afterClear = calculateOutputRating(roleOverrideGame, outputContext)
+assert.equal(afterClear.role.role, "adc")
+
+// 耀光不应被计为 AP 装备；真实 AP 成装与散件应正确计数。
+const apItemMap = {
+  3057: { id: 3057, name: "耀光", iconPath: "" },
+  3089: { id: 3089, name: "灭世者的死亡之帽", iconPath: "" },
+  1082: { id: 1082, name: "黑暗封印", iconPath: "" },
+}
+assert.deepEqual(countApItems([3057], apItemMap), { completed: 0, total: 0 })
+assert.deepEqual(countApItems([3089, 1082], apItemMap), { completed: 1, total: 2 })
+
+// 版本识别应优先使用 gameVersion 字段，而不是仅凭本地时间戳。
+assert.equal(classifyHexVersion(Date.parse("2026-01-01T00:00:00+08:00"), "16.21.654.123"), "4.0")
+assert.equal(classifyHexVersion(Date.parse("2026-11-01T00:00:00+08:00"), "16.5.1"), "2.0")
+
+// 历史旧海克斯 ID 应按中文名归一到现役池 ID，避免误报绝版。
+const mockHexBaseline = {
+  live_augments: ["1030"],
+  live_augments_meta: {
+    "1030": { name: "尤里卡", rarity: "Prismatic" },
+  },
+  aug_wr: { "1030": [0.55, 1000] },
+  heroes: {},
+}
+const mockAugmentMap = {
+  30: { id: 30, name: "尤里卡", iconPath: "" },
+  9999: { id: 9999, name: "真绝版海克斯", iconPath: "" },
+}
+assert.equal(canonicalAugmentId(30, mockAugmentMap, mockHexBaseline), 1030)
+assert.equal(canonicalAugmentId(9999, mockAugmentMap, mockHexBaseline), 9999)
+
+// 动态壁纸失焦/隐藏自动暂停判定
+assert.equal(
+  shouldPauseDynamicWallpaper({ pauseOnInactive: true, windowFocused: false, pageHidden: false }),
+  true,
+)
+assert.equal(
+  shouldPauseDynamicWallpaper({ pauseOnInactive: true, windowFocused: true, pageHidden: false }),
+  false,
+)
+assert.equal(
+  shouldPauseDynamicWallpaper({ pauseOnInactive: false, windowFocused: false, pageHidden: false }),
+  false,
+)
+assert.equal(
+  shouldPauseDynamicWallpaper({ pauseOnInactive: false, windowFocused: true, pageHidden: true }),
+  true,
+)
+assert.equal(
+  shouldPauseDynamicWallpaper({
+    pauseOnInactive: false,
+    windowFocused: true,
+    pageHidden: false,
+    windowMinimized: true,
+  }),
+  true,
+)
+
+// 开黑「谁爱玩的英雄在朋友手里（>5 局）胜率更高」规则校验
+const squadMembers = ["__self__", "friend-a", "friend-b"]
+const squadNames = { __self__: "小明（你）", "friend-a": "小红", "friend-b": "小刚" }
+const squadHeroStats = {
+  __self__: {
+    157: { games: 16, wins: 7, matches: [] }, // 亚索 43.75%（第1爱玩）
+    22: { games: 10, wins: 5, matches: [] }, // 艾希 50%（第2爱玩）
+    64: { games: 8, wins: 4, matches: [] }, // 盲僧 50%（第3爱玩）
+  },
+  "friend-a": {
+    157: { games: 6, wins: 5, matches: [] }, // >5 局，83.3% > 43.75%（入榜）
+    22: { games: 5, wins: 5, matches: [] }, // 刚好 5 局（不满足 >5，必须排除）
+    64: { games: 8, wins: 4, matches: [] }, // 50% 平局（必须排除）
+  },
+  "friend-b": {
+    157: { games: 8, wins: 6, matches: [] }, // >5 局，75% > 43.75%（第二高朋友）
+  },
+}
+const outperformRes = computeFriendOutperformsFavHeroes(squadMembers, squadNames, squadHeroStats)
+assert.equal(outperformRes.usedFallbackOwnerFloor, false)
+// 亚索同时产生 2 条反差记录（按胜率领先降序）：__self__ -> friend-a (+39.6%) 与 friend-b -> friend-a (+8.3%)；
+// 艾希（朋友刚好 5 局）与盲僧（胜率打平）均被严格排除。
+assert.equal(outperformRes.entries.length, 2)
+assert.equal(outperformRes.entries[0].ownerMid, "__self__")
+assert.equal(outperformRes.entries[0].championId, 157)
+assert.equal(outperformRes.entries[0].ownerFavRank, 1)
+assert.equal(outperformRes.entries[0].friendMid, "friend-a")
+assert.equal(outperformRes.entries[0].friendGames, 6)
+assert.equal(outperformRes.entries[0].otherHigherFriendCount, 1)
+assert.ok(outperformRes.entries[0].lead > 0.39)
+assert.equal(outperformRes.entries[1].ownerMid, "friend-b")
+assert.equal(outperformRes.entries[1].friendMid, "friend-a")
+assert.ok(outperformRes.entries[0].lead > outperformRes.entries[1].lead)
+assert.equal(outperformRes.byOwner.__self__.length, 1)
+assert.equal(outperformRes.byOwner["friend-a"].length, 0)
+
+// 样本较少时原主人门槛自动放宽至 >=3 局，但朋友仍死守严格 >5 局
+const smallOwnerStats = {
+  __self__: {
+    99: { games: 4, wins: 1, matches: [] },
+    81: { games: 4, wins: 1, matches: [] },
+  },
+  "friend-a": {
+    99: { games: 6, wins: 5, matches: [] }, // >5 局，应命中
+    81: { games: 5, wins: 5, matches: [] }, // 5 局，不应命中
+  },
+}
+const fallbackOutperform = computeFriendOutperformsFavHeroes(
+  ["__self__", "friend-a"],
+  squadNames,
+  smallOwnerStats,
+)
+assert.equal(fallbackOutperform.usedFallbackOwnerFloor, true)
+assert.equal(fallbackOutperform.ownerMinGamesUsed, 3)
+assert.equal(fallbackOutperform.entries.length, 1)
+assert.equal(fallbackOutperform.entries[0].championId, 99)
 
 console.log("Scoring verification passed")

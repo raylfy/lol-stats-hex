@@ -28,6 +28,7 @@ export const augmentPacePlugin: StatsPluginDefinition = {
       if (g.win) winBuckets.get(k)?.push(g)
     }
 
+    const totalWins = BUCKETS.reduce((s, k) => s + (winBuckets.get(k)?.length || 0), 0)
     const maxWins = Math.max(1, ...BUCKETS.map((k) => winBuckets.get(k)?.length || 0))
     let peakKey = "4"
     let peakCount = -1
@@ -46,7 +47,7 @@ export const augmentPacePlugin: StatsPluginDefinition = {
         heightPct: ws.length ? Math.max(8, Math.round((ws.length / maxWins) * 100)) : 4,
         displayValue: `${ws.length}胜`,
         subLabel: alls.length ? `胜率${pct(wr, 0)}` : "0局",
-        tone: ws.length === maxWins ? "purple" : "accent",
+        tone: totalWins > 0 && ws.length === maxWins ? "purple" : "accent",
         action: ws.length
           ? {
               drilldown: {
@@ -60,7 +61,10 @@ export const augmentPacePlugin: StatsPluginDefinition = {
 
     return {
       kicker: "海克斯节奏 · 独立直方图",
-      headline: `通常拿到 ${peakKey} 个海克斯，你就能收下比赛`,
+      headline:
+        totalWins > 0
+          ? `通常拿到 ${peakKey} 个海克斯，你就能收下比赛`
+          : "当前筛选下暂无胜局，等待你拿下首胜",
       subtitle: "横坐标为本局结束时拿到的海克斯数量，柱高代表赢局数（点击任意柱子看对应胜局）",
       blocks: [
         {

@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue"
-import { activeSkin, wallpaperConfig } from "../skins/skinEngine"
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue"
+import { getCurrentWindow } from "@tauri-apps/api/window"
+import {
+  activeSkin,
+  shouldPauseDynamicWallpaper,
+  wallpaperConfig,
+} from "../skins/skinEngine"
 
 interface Ripple {
   id: number
@@ -8,16 +13,46 @@ interface Ripple {
   y: number
 }
 
+const MAX_RIPPLES = 8
 const ripples = ref<Ripple[]>([])
-const pointerX = ref(-999)
-const pointerY = ref(-999)
+const videoRef = ref<HTMLVideoElement | null>(null)
+const cursorGlowRef = ref<HTMLElement | null>(null)
+const videoFailed = ref(false)
+const windowFocused = ref(typeof document === "undefined" ? true : document.hasFocus())
+const pageHidden = ref(typeof document === "undefined" ? false : document.hidden)
+const windowMinimized = ref(false)
 let rippleSeq = 1
+const rippleTimers = new Map<number, number>()
+let pointerRaf = 0
+let latestPointerX = -999
+let latestPointerY = -999
+let disposed = false
+let hasNativeFocusListener = false
+let unlistenFocus: (() => void) | null = null
 
 const hasWallpaper = computed(
   () => wallpaperConfig.value.enabled && Boolean(wallpaperConfig.value.mediaUrl),
 )
+const isVideoWallpaper = computed(
+  () => hasWallpaper.value && wallpaperConfig.value.playableKind === "video" && !videoFailed.value,
+)
+const isWallpaperPaused = computed(() =>
+  shouldPauseDynamicWallpaper({
+    pauseOnInactive: wallpaperConfig.value.pauseOnInactive,
+    windowFocused: windowFocused.value,
+    pageHidden: pageHidden.value,
+    windowMinimized: windowMinimized.value,
+  }),
+)
 const showAmbientAura = computed(() => Boolean(activeSkin.value.effects.ambientAura))
 const showClickRipple = computed(() => Boolean(activeSkin.value.effects.clickRipple))
+
+watch(
+  () => wallpaperConfig.value.mediaUrl,
+  () => {
+    videoFailed.value = false
+  },
+)
 
 const mediaStyle = computed(() => ({
   opacity: String(wallpaperConfig.value.opacity),
@@ -34,52 +69,196 @@ const scrimStyle = computed(() => {
   }
 })
 
-const cursorGlowStyle = computed(() => ({
-  transform: `translate3d(${pointerX.value - 220}px, ${pointerY.value - 220}px, 0)`,
-}))
+function flushPointerGlow() {
+  pointerRaf = 0
+  const el = cursorGlowRef.value
+  if (!el) return
+  if (latestPointerX > 0) {
+    el.style.opacity = "1"
+    el.style.transform = `translate3d(${latestPointerX - 220}px, ${latestPointerY - 220}px, 0)`
+  } else {
+    el.style.opacity = "0"
+  }
+}
 
 function onPointerMove(e: PointerEvent) {
-  if (!showAmbientAura.value) return
-  pointerX.value = e.clientX
-  pointerY.value = e.clientY
+  if (!showAmbientAura.value || isWallpaperPaused.value) return
+  latestPointerX = e.clientX
+  latestPointerY = e.clientY
+  if (!pointerRaf) {
+    pointerRaf = window.requestAnimationFrame(flushPointerGlow)
+  }
 }
 
 function onPointerDown(e: PointerEvent) {
   if (!showClickRipple.value || e.button !== 0) return
   const id = rippleSeq++
+  if (ripples.value.length >= MAX_RIPPLES) {
+    const oldest = ripples.value.shift()
+    if (oldest) {
+      const oldTimer = rippleTimers.get(oldest.id)
+      if (oldTimer !== undefined) {
+        window.clearTimeout(oldTimer)
+        rippleTimers.delete(oldest.id)
+      }
+    }
+  }
   ripples.value.push({ id, x: e.clientX, y: e.clientY })
-  window.setTimeout(() => {
+  const timer = window.setTimeout(() => {
+    rippleTimers.delete(id)
     ripples.value = ripples.value.filter((r) => r.id !== id)
   }, 520)
+  rippleTimers.set(id, timer)
 }
 
-onMounted(() => {
+function hideCursorGlow() {
+  if (pointerRaf) {
+    window.cancelAnimationFrame(pointerRaf)
+    pointerRaf = 0
+  }
+  latestPointerX = -999
+  latestPointerY = -999
+  if (cursorGlowRef.value) {
+    cursorGlowRef.value.style.opacity = "0"
+  }
+}
+
+function syncVideoPlayback() {
+  const video = videoRef.value
+  if (!video) return
+  if (!isVideoWallpaper.value || isWallpaperPaused.value) {
+    if (!video.paused) {
+      video.pause()
+    }
+    return
+  }
+  if (video.paused) {
+    void video.play().catch(() => {})
+  }
+}
+
+function onVideoPlay() {
+  if (isWallpaperPaused.value && videoRef.value && !videoRef.value.paused) {
+    videoRef.value.pause()
+  }
+}
+
+function onVisibilityChange() {
+  pageHidden.value = document.hidden
+  if (!document.hidden) {
+    windowMinimized.value = false
+  }
+}
+
+function onWindowBlur() {
+  if (hasNativeFocusListener) return
+  windowFocused.value = false
+}
+
+function onWindowFocus() {
+  if (hasNativeFocusListener) return
+  windowFocused.value = true
+}
+
+function onVideoError() {
+  videoFailed.value = true
+}
+
+watch(
+  [
+    isWallpaperPaused,
+    isVideoWallpaper,
+    () => wallpaperConfig.value.mediaUrl,
+    videoRef,
+  ],
+  () => {
+    if (isWallpaperPaused.value) {
+      hideCursorGlow()
+    }
+    syncVideoPlayback()
+  },
+  { flush: "post" },
+)
+
+onMounted(async () => {
+  disposed = false
   window.addEventListener("pointermove", onPointerMove, { passive: true })
   window.addEventListener("pointerdown", onPointerDown, { passive: true })
+  window.addEventListener("blur", onWindowBlur)
+  window.addEventListener("focus", onWindowFocus)
+  document.addEventListener("visibilitychange", onVisibilityChange)
+
+  try {
+    const win = getCurrentWindow()
+    const [focused, minimized] = await Promise.all([
+      win.isFocused().catch(() => document.hasFocus()),
+      win.isMinimized().catch(() => document.hidden),
+    ])
+    if (disposed) return
+    windowFocused.value = focused
+    windowMinimized.value = minimized
+
+    const unlisten = await win.onFocusChanged(({ payload: isFocused }) => {
+      if (disposed) return
+      windowFocused.value = isFocused
+      if (isFocused) {
+        windowMinimized.value = false
+      }
+    })
+    if (disposed) {
+      unlisten()
+      return
+    }
+    hasNativeFocusListener = true
+    unlistenFocus = unlisten
+  } catch {
+    // 非 Tauri 浏览器预览模式沿用 window focus/blur 与 visibilitychange
+    windowFocused.value = document.hasFocus()
+  }
+  syncVideoPlayback()
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  hasNativeFocusListener = false
+  unlistenFocus?.()
+  unlistenFocus = null
   window.removeEventListener("pointermove", onPointerMove)
   window.removeEventListener("pointerdown", onPointerDown)
+  window.removeEventListener("blur", onWindowBlur)
+  window.removeEventListener("focus", onWindowFocus)
+  document.removeEventListener("visibilitychange", onVisibilityChange)
+  if (pointerRaf) {
+    window.cancelAnimationFrame(pointerRaf)
+    pointerRaf = 0
+  }
+  for (const timer of rippleTimers.values()) {
+    window.clearTimeout(timer)
+  }
+  rippleTimers.clear()
 })
 </script>
 
 <template>
   <!-- Wallpaper Backdrop (behind .app-shell) -->
-  <div v-if="hasWallpaper" class="wp-backdrop" aria-hidden="true">
+  <div v-if="hasWallpaper" class="wp-backdrop" :class="{ 'is-paused': isWallpaperPaused }" aria-hidden="true">
     <video
-      v-if="wallpaperConfig.playableKind === 'video'"
+      v-if="wallpaperConfig.playableKind === 'video' && !videoFailed"
+      ref="videoRef"
       :key="wallpaperConfig.mediaUrl"
       class="wp-media"
       :src="wallpaperConfig.mediaUrl"
       :style="mediaStyle"
-      autoplay
+      :autoplay="!isWallpaperPaused"
       loop
       muted
       playsinline
+      @loadeddata="syncVideoPlayback"
+      @play="onVideoPlay"
+      @error="onVideoError"
     />
     <img
-      v-else
+      v-else-if="wallpaperConfig.playableKind !== 'video'"
       class="wp-media"
       :src="wallpaperConfig.mediaUrl"
       :style="mediaStyle"
@@ -89,10 +268,10 @@ onBeforeUnmount(() => {
   </div>
 
   <!-- Obsidian Prism Ambient Aura -->
-  <div v-if="showAmbientAura" class="prism-aura-layer" aria-hidden="true">
+  <div v-if="showAmbientAura" class="prism-aura-layer" :class="{ 'is-paused': isWallpaperPaused }" aria-hidden="true">
     <div class="prism-orb orb-1" />
     <div class="prism-orb orb-2" />
-    <div v-if="pointerX > 0" class="prism-cursor-glow" :style="cursorGlowStyle" />
+    <div ref="cursorGlowRef" class="prism-cursor-glow" style="opacity: 0" />
   </div>
 
   <!-- Click Ripple Layer -->
@@ -134,6 +313,11 @@ onBeforeUnmount(() => {
   z-index: 0;
   overflow: hidden;
   pointer-events: none;
+}
+
+.wp-backdrop.is-paused *,
+.prism-aura-layer.is-paused * {
+  animation-play-state: paused !important;
 }
 
 .prism-orb {

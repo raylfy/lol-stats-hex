@@ -1,4 +1,5 @@
 import type { GlobalChampionBaseline, RecentGame } from "./types"
+import { heroRoleOverridesVersion } from "./heroRoleOverrides"
 import {
   analyzePlayerRole,
   roleVectorText,
@@ -499,31 +500,39 @@ function isHexAramGame(game: RecentGame) {
 }
 
 const DEFAULT_RATING_CONTEXT: RatingContext = {}
-const outputRatingCache = new WeakMap<RecentGame, WeakMap<RatingContext, OutputRating>>()
+interface VersionedCacheEntry<T> {
+  version: number
+  value: T
+}
+const outputRatingCache = new WeakMap<
+  RecentGame,
+  WeakMap<RatingContext, VersionedCacheEntry<OutputRating>>
+>()
 const globalRatingCache = new WeakMap<
   RecentGame,
-  WeakMap<RatingContext, WeakMap<object, GlobalRating>>
+  WeakMap<RatingContext, WeakMap<object, VersionedCacheEntry<GlobalRating>>>
 >()
 const globalSupportBenchmarkCache = new WeakMap<
   object,
-  WeakMap<RatingContext, GlobalSupportBenchmark>
+  WeakMap<RatingContext, VersionedCacheEntry<GlobalSupportBenchmark>>
 >()
 
 export function calculateOutputRating(
   game: RecentGame,
   context: RatingContext = DEFAULT_RATING_CONTEXT,
 ): OutputRating {
+  const roleVersion = heroRoleOverridesVersion.value
   let contextCache = outputRatingCache.get(game)
   if (!contextCache) {
-    contextCache = new WeakMap<RatingContext, OutputRating>()
+    contextCache = new WeakMap<RatingContext, VersionedCacheEntry<OutputRating>>()
     outputRatingCache.set(game, contextCache)
   }
 
   const cached = contextCache.get(context)
-  if (cached) return cached
+  if (cached && cached.version === roleVersion) return cached.value
 
   const rating = calculateOutputRatingUncached(game, context)
-  contextCache.set(context, rating)
+  contextCache.set(context, { version: roleVersion, value: rating })
   return rating
 }
 
@@ -532,6 +541,7 @@ export function calculateGlobalRating(
   context: RatingContext = DEFAULT_RATING_CONTEXT,
   baselines?: ReadonlyMap<number, GlobalChampionBaseline>,
 ): GlobalRating {
+  const roleVersion = heroRoleOverridesVersion.value
   const baseRating = calculateOutputRating(game, context)
   if (ratingFamily(baseRating.role.role) !== "support") {
     return unavailableGlobalRating(baseRating, "仅辅助评分分支引入全服水平")
@@ -550,17 +560,20 @@ export function calculateGlobalRating(
   const baselineCacheKey = baselines as object
   let contextCache = globalRatingCache.get(game)
   if (!contextCache) {
-    contextCache = new WeakMap<RatingContext, WeakMap<object, GlobalRating>>()
+    contextCache = new WeakMap<
+      RatingContext,
+      WeakMap<object, VersionedCacheEntry<GlobalRating>>
+    >()
     globalRatingCache.set(game, contextCache)
   }
   let baselineCache = contextCache.get(context)
   if (!baselineCache) {
-    baselineCache = new WeakMap<object, GlobalRating>()
+    baselineCache = new WeakMap<object, VersionedCacheEntry<GlobalRating>>()
     contextCache.set(context, baselineCache)
   }
 
   const cached = baselineCache.get(baselineCacheKey)
-  if (cached) return cached
+  if (cached && cached.version === roleVersion) return cached.value
 
   const rating = calculateGlobalRatingUncached(
     game,
@@ -569,7 +582,7 @@ export function calculateGlobalRating(
     baseline,
     baselines,
   )
-  baselineCache.set(baselineCacheKey, rating)
+  baselineCache.set(baselineCacheKey, { version: roleVersion, value: rating })
   return rating
 }
 
@@ -1017,6 +1030,7 @@ function cachedGlobalSupportBenchmark(
   baselines: ReadonlyMap<number, GlobalChampionBaseline>,
   context: RatingContext,
 ) {
+  const roleVersion = heroRoleOverridesVersion.value
   const cacheKey = baselines as object
   let contextCache = globalSupportBenchmarkCache.get(cacheKey)
   if (!contextCache) {
@@ -1025,10 +1039,10 @@ function cachedGlobalSupportBenchmark(
   }
 
   const cached = contextCache.get(context)
-  if (cached) return cached
+  if (cached && cached.version === roleVersion) return cached.value
 
   const benchmark = buildGlobalSupportBenchmark(baselines, context)
-  contextCache.set(context, benchmark)
+  contextCache.set(context, { version: roleVersion, value: benchmark })
   return benchmark
 }
 

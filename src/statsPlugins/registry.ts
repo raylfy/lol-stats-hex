@@ -11,6 +11,7 @@ import { augmentPacePlugin } from "./plugins/augmentPace.plugin"
 import { augmentVsBaselinePlugin } from "./plugins/augmentVsBaseline.plugin"
 import { retiredAugmentsPlugin } from "./plugins/retiredAugments.plugin"
 import { premadeSquadPlugin } from "./plugins/premadeSquad.plugin"
+import { friendHeroOutperformPlugin } from "./plugins/friendHeroOutperform.plugin"
 import { squadFunBoardsPlugin } from "./plugins/squadFunBoards.plugin"
 import { rivalsAndMatesPlugin } from "./plugins/rivalsAndMates.plugin"
 import { extremesAndRecordsPlugin } from "./plugins/extremesAndRecords.plugin"
@@ -34,6 +35,7 @@ export const STATS_PLUGINS: readonly StatsPluginDefinition[] = [
   augmentVsBaselinePlugin,
   retiredAugmentsPlugin,
   premadeSquadPlugin,
+  friendHeroOutperformPlugin,
   squadFunBoardsPlugin,
   rivalsAndMatesPlugin,
   extremesAndRecordsPlugin,
