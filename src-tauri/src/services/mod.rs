@@ -2,9 +2,10 @@ pub mod appearance;
 #[cfg(target_os = "windows")]
 pub mod bench_click_overlay;
 pub mod client_discovery;
+#[cfg(target_os = "windows")]
+pub(crate) mod client_window;
 pub mod error;
 pub mod global_baselines;
-pub mod hex_winrate;
 pub mod lcu;
 pub mod local_api;
 pub mod local_archive;

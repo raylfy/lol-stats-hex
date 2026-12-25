@@ -6,8 +6,7 @@
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible,
+    EnumWindows, GetClientRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
 };
 
 const MIN_CLIENT_WIDTH: i32 = 800;
@@ -43,10 +42,6 @@ pub(crate) fn find_client_window(pid: u32) -> Option<ClientWindowBounds> {
 
     let hwnd = search.best?.0;
     client_bounds(hwnd)
-}
-
-pub(crate) fn is_foreground(bounds: &ClientWindowBounds) -> bool {
-    unsafe { GetForegroundWindow() == bounds.hwnd }
 }
 
 fn client_bounds(hwnd: HWND) -> Option<ClientWindowBounds> {

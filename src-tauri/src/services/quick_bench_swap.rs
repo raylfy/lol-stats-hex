@@ -19,7 +19,7 @@ use crate::services::bench_click_overlay::{self, BenchClickOverlayBounds};
 #[cfg(target_os = "windows")]
 use crate::services::client_discovery::discover_primary_client;
 #[cfg(target_os = "windows")]
-use crate::services::hex_winrate::client_window::{self, ClientWindowBounds};
+use crate::services::client_window::{self, ClientWindowBounds};
 #[cfg(target_os = "windows")]
 use crate::services::lcu::LcuClient;
 

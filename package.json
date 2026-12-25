@@ -11,8 +11,6 @@
     "check:backend": "cargo check --manifest-path .\\src-tauri\\Cargo.toml",
     "test:scoring": "node ./scripts/verify-scoring.mjs",
     "test:backend": "cargo test --manifest-path .\\src-tauri\\Cargo.toml",
-    "test:aramkit-proxy": "node --test ./scripts/verify-aramkit-proxy.mjs",
-    "test:hex-detection": "node --test ./scripts/verify-hex-detection.mjs",
     "build": "vue-tsc --noEmit && vite build",
     "verify": "node ./scripts/verify.mjs",
     "verify:watch": "node ./scripts/verify.mjs --watch",
