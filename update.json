@@ -1,12 +1,12 @@
 {
-  "version": "0.8.3",
-  "title": "LOL Stats 0.8.3 测试版（已开源）",
-  "message": "0.8.3 测试版已发布，继续用于功能验证。项目源码现已在 GitHub 开放：https://github.com/cridyy/lol-stats 。下载密码：djvm",
-  "downloadUrl": "https://crescendum.lanzout.com/b00rp145sh",
+  "version": "0.8.4",
+  "title": "LOL Stats · 海克斯大乱斗深度增强版 v0.8.4-hex",
+  "message": "v0.8.4-hex 已发布，可前往 GitHub Releases 下载最新安装版或便携单文件版。",
+  "downloadUrl": "https://github.com/raylfy/lol-stats-hex/releases/latest",
   "notes": [
-    "本地战绩主数据库容量上限为 1 GB，接近上限时自动清理最旧缓存，优先保留近期战绩",
-    "已有超限数据库会自动清理并回收空间，减少长期使用带来的磁盘占用",
-    "项目源码现已开源，GitHub：https://github.com/cridyy/lol-stats",
-    "如果遇到 bug，请在反馈帖子中留言"
+    "动态壁纸智能省电：切换到其他软件或窗口最小化时自动暂停视频解码与背景动态特效，切回即刻恢复（支持开关调节，默认开启）",
+    "新增开黑反差榜单：统计每位车队成员爱玩的英雄在同车朋友手里（使用 >5 局）胜率更高的排行，支持全车队总榜与成员分卡钻取",
+    "性能与体积大幅瘦身：清理废弃 OCR/ncnn 模块，按需懒加载海克斯基线数据（首屏入口 JS 缩减约 46%）",
+    "全栈稳定性与安全加固：严格 CSP、SQLite 并发事务与大小写 PUUID 归一迁移、本地流媒体与接口鉴权强化、历史海克斯 ID 自动归一消除绝版误报"
   ]
 }

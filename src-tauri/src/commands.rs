@@ -78,8 +78,9 @@ const LIVE_MAX_SCAN_DEPTH: usize = 150;
 const LIVE_MATCH_LIMIT: usize = 50;
 const LIVE_MIN_VALID_GAME_DURATION_SECONDS: i64 = 8 * 60;
 const LIVE_MIN_VALID_HEX_ARAM_DURATION_SECONDS: i64 = 3 * 60;
-const UPDATE_MANIFEST_URL: &str = "https://gitee.com/Crescenre/lol-stats/raw/main/update.json";
-const UPDATE_DOWNLOAD_PAGE_URL: &str = "https://crescendum.lanzout.com/b00rp145sh";
+const UPDATE_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/raylfy/lol-stats-hex/main/update.json";
+const UPDATE_DOWNLOAD_PAGE_URL: &str = "https://github.com/raylfy/lol-stats-hex/releases/latest";
 const ALL_SEARCH_SERVER_ID: &str = "ALL";
 const ALL_SEARCH_SGP_SERVER_IDS: [&str; 8] = [
     "TENCENT_HN1",
