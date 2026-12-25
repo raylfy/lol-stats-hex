@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{async_runtime, AppHandle, Emitter, State};
+use tauri::{async_runtime, AppHandle, Emitter, State, WebviewWindow};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Semaphore;
 
@@ -77,6 +77,7 @@ const LIVE_SCAN_BATCH_DEPTH: usize = 20;
 const LIVE_MAX_SCAN_DEPTH: usize = 150;
 const LIVE_MATCH_LIMIT: usize = 50;
 const LIVE_MIN_VALID_GAME_DURATION_SECONDS: i64 = 8 * 60;
+const LIVE_MIN_VALID_HEX_ARAM_DURATION_SECONDS: i64 = 3 * 60;
 const UPDATE_MANIFEST_URL: &str = "https://gitee.com/Crescenre/lol-stats/raw/main/update.json";
 const UPDATE_DOWNLOAD_PAGE_URL: &str = "https://crescendum.lanzout.com/b00rp145sh";
 const ALL_SEARCH_SERVER_ID: &str = "ALL";
@@ -97,6 +98,15 @@ static PLAYER_ELO_JOBS: LazyLock<Mutex<HashMap<String, PlayerEloTaskEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static PLAYER_ELO_JOB_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(PLAYER_ELO_MAX_CONCURRENT_JOBS)));
+static UPDATE_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|error| error.to_string())
+});
+static ARCHIVE_RESET_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 const PLAYER_ELO_JOB_RETENTION: Duration = Duration::from_secs(10 * 60);
 const PLAYER_ELO_MAX_CONCURRENT_JOBS: usize = 2;
@@ -213,6 +223,27 @@ fn store_player_elo_job(status: PlayerEloEstimateTaskStatus) {
     }
 }
 
+/// 原子检查是否已有运行/排队中的同 ID 任务；无冲突时才写入 pending 占位，避免重复拉起后台任务。
+fn try_reserve_player_elo_job(
+    pending_status: PlayerEloEstimateTaskStatus,
+) -> Option<PlayerEloEstimateTaskStatus> {
+    if let Ok(mut jobs) = PLAYER_ELO_JOBS.lock() {
+        if let Some(existing) = jobs.get(&pending_status.job_id) {
+            if matches!(existing.status.status.as_str(), "pending" | "running") {
+                return Some(existing.status.clone());
+            }
+        }
+        jobs.insert(
+            pending_status.job_id.clone(),
+            PlayerEloTaskEntry {
+                status: pending_status,
+                updated_at: Instant::now(),
+            },
+        );
+    }
+    None
+}
+
 #[tauri::command]
 pub fn app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -273,8 +304,10 @@ pub async fn export_diagnostic_logs(app: AppHandle) -> Result<DiagnosticExport, 
 }
 
 #[tauri::command]
-pub fn load_global_baselines() -> Result<GlobalBaselineDataset, String> {
-    load_current_dataset()
+pub async fn load_global_baselines() -> Result<GlobalBaselineDataset, String> {
+    async_runtime::spawn_blocking(load_current_dataset)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -399,7 +432,10 @@ pub async fn load_friends(include_since: Option<bool>) -> Result<Vec<FriendToolE
 }
 
 #[tauri::command]
-pub fn send_alt_left_shortcut() -> Result<(), String> {
+pub fn send_alt_left_shortcut(window: WebviewWindow) -> Result<(), String> {
+    if !window.is_focused().unwrap_or(false) {
+        return Ok(());
+    }
     send_alt_left_shortcut_impl()
 }
 
@@ -409,6 +445,21 @@ fn send_alt_left_shortcut_impl() -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_LEFT, VK_MENU,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    let mut foreground_pid = 0u32;
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_null() {
+        return Ok(());
+    }
+    unsafe {
+        GetWindowThreadProcessId(foreground, &mut foreground_pid);
+    }
+    if foreground_pid != std::process::id() {
+        return Ok(());
+    }
 
     fn key_input(vk: u16, key_up: bool) -> INPUT {
         INPUT {
@@ -614,11 +665,10 @@ pub async fn connection_status() -> Result<ConnectionStatus, String> {
 #[tauri::command]
 pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
     let current_version = env!("CARGO_PKG_VERSION").to_string();
-    let http = reqwest::Client::builder()
-        .use_rustls_tls()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|error| app_error(AppError::Http(error)))?;
+    let http = UPDATE_HTTP_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|error| format!("初始化更新检查 HTTP 客户端失败：{error}"))?;
 
     let fallback = AppUpdateInfo {
         current_version: current_version.clone(),
@@ -652,10 +702,13 @@ pub async fn check_app_update() -> Result<AppUpdateInfo, String> {
         return Ok(fallback);
     }
 
-    let release_page_url = if manifest.download_url.trim().is_empty() {
-        UPDATE_DOWNLOAD_PAGE_URL.to_string()
+    let trimmed_download = manifest.download_url.trim();
+    let release_page_url = if trimmed_download.starts_with("https://")
+        && !trimmed_download.chars().any(char::is_control)
+    {
+        trimmed_download.to_string()
     } else {
-        manifest.download_url
+        UPDATE_DOWNLOAD_PAGE_URL.to_string()
     };
     let release_notes = normalize_release_notes(manifest.notes, manifest.changelog);
 
@@ -882,7 +935,7 @@ pub async fn load_ranked_stats(
 
 #[tauri::command]
 pub async fn load_lcu_asset(path: String) -> Result<String, String> {
-    let cached = read_offline_assets(&[path.clone()]);
+    let cached = read_offline_assets(std::slice::from_ref(&path));
     if let Some(url) = cached.get(&path) {
         return Ok(url.clone());
     }
@@ -1124,6 +1177,7 @@ pub async fn search_player(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn search_player_with_progress(
     app: AppHandle,
     query: String,
@@ -1244,21 +1298,25 @@ pub fn cancel_stats_load(request_id: String) {
 }
 
 #[tauri::command]
-pub fn copy_png_to_clipboard(bytes: Vec<u8>) -> Result<(), String> {
-    let image = image::load_from_memory(&bytes)
-        .map_err(|error| format!("图片解码失败：{error}"))?
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-    let data = arboard::ImageData {
-        width: width as usize,
-        height: height as usize,
-        bytes: Cow::Owned(image.into_raw()),
-    };
+pub async fn copy_png_to_clipboard(bytes: Vec<u8>) -> Result<(), String> {
+    async_runtime::spawn_blocking(move || {
+        let image = image::load_from_memory(&bytes)
+            .map_err(|error| format!("图片解码失败：{error}"))?
+            .to_rgba8();
+        let (width, height) = image.dimensions();
+        let data = arboard::ImageData {
+            width: width as usize,
+            height: height as usize,
+            bytes: Cow::Owned(image.into_raw()),
+        };
 
-    arboard::Clipboard::new()
-        .map_err(|error| format!("无法打开系统剪切板：{error}"))?
-        .set_image(data)
-        .map_err(|error| format!("无法写入系统剪切板：{error}"))
+        arboard::Clipboard::new()
+            .map_err(|error| format!("无法打开系统剪切板：{error}"))?
+            .set_image(data)
+            .map_err(|error| format!("无法写入系统剪切板：{error}"))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1305,16 +1363,22 @@ pub async fn load_match_detail_premades(
 }
 
 #[tauri::command]
-pub fn list_local_profiles() -> Vec<LocalProfileSummary> {
-    list_local_profiles_service()
+pub async fn list_local_profiles() -> Vec<LocalProfileSummary> {
+    async_runtime::spawn_blocking(list_local_profiles_service)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn delete_local_profile(
+pub async fn delete_local_profile(
     puuid: String,
     sgp_server_id: Option<String>,
 ) -> Result<usize, String> {
-    delete_local_profile_service(&puuid, sgp_server_id.as_deref()).map_err(app_error)
+    async_runtime::spawn_blocking(move || {
+        delete_local_profile_service(&puuid, sgp_server_id.as_deref()).map_err(app_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1389,22 +1453,30 @@ pub async fn archive_player_profile(
 }
 
 #[tauri::command]
-pub fn load_local_archive_stats(
+pub async fn load_local_archive_stats(
     puuid: String,
     sgp_server_id: Option<String>,
     depth: usize,
 ) -> Result<PlayerStatsResponse, String> {
-    load_local_archive_stats_service(&puuid, sgp_server_id.as_deref(), depth).map_err(app_error)
+    async_runtime::spawn_blocking(move || {
+        load_local_archive_stats_service(&puuid, sgp_server_id.as_deref(), depth).map_err(app_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn local_archive_status() -> LocalArchiveStatus {
-    local_archive_status_service()
+pub async fn local_archive_status() -> Result<LocalArchiveStatus, String> {
+    async_runtime::spawn_blocking(local_archive_status_service)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn discover_aramhex_caches() -> Vec<AramHexCacheCandidate> {
-    discover_aramhex_caches_service()
+pub async fn discover_aramhex_caches() -> Vec<AramHexCacheCandidate> {
+    async_runtime::spawn_blocking(discover_aramhex_caches_service)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -1468,84 +1540,125 @@ pub async fn sync_current_account_archive() -> Result<LocalArchiveSyncResult, St
 }
 
 #[tauri::command]
-pub fn export_local_archive_backup() -> Result<LocalArchiveBackupResult, String> {
-    export_local_archive_backup_service().map_err(app_error)
+pub async fn export_local_archive_backup() -> Result<LocalArchiveBackupResult, String> {
+    async_runtime::spawn_blocking(|| export_local_archive_backup_service().map_err(app_error))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn import_local_archive_backup(file_path: String) -> Result<LocalArchiveImportResult, String> {
-    import_local_archive_backup_service(&file_path).map_err(app_error)
+pub async fn import_local_archive_backup(
+    file_path: String,
+) -> Result<LocalArchiveImportResult, String> {
+    async_runtime::spawn_blocking(move || {
+        import_local_archive_backup_service(&file_path).map_err(app_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub fn open_archive_directory(app: AppHandle) -> Result<String, String> {
     let dir = local_archive_dir_path().map_err(app_error)?;
-    let _ = app.opener().open_path(&dir, None::<&str>);
+    app.opener()
+        .open_path(&dir, None::<&str>)
+        .map_err(|error| format!("无法打开存档目录：{error}"))?;
     Ok(dir)
 }
 
 #[tauri::command]
-pub fn clear_local_match_archive() -> Result<usize, String> {
-    clear_local_match_archive_service().map_err(app_error)
+pub async fn clear_local_match_archive() -> Result<usize, String> {
+    async_runtime::spawn_blocking(|| clear_local_match_archive_service().map_err(app_error))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn reset_and_resync_local_archive() -> Result<LocalArchiveSyncResult, String> {
-    // 先确认客户端在线，避免离线时误清空已有存档
-    let _ = create_clients().map_err(app_error)?;
-    let _ = clear_local_match_archive_service().map_err(app_error)?;
+    let _guard = ARCHIVE_RESET_LOCK.lock().await;
+    // 先验证客户端已登录且 SGP 凭证可用，避免登录页或断网状态下清空已有存档
+    let clients = create_clients().map_err(app_error)?;
+    let _ = clients.lcu.current_summoner().await.map_err(app_error)?;
+    let _ = crate::services::sgp::SgpClient::new(&clients.lcu, &clients.auth, None)
+        .await
+        .map_err(app_error)?;
+    let _ = async_runtime::spawn_blocking(|| clear_local_match_archive_service().map_err(app_error))
+        .await
+        .map_err(|error| error.to_string())??;
     sync_current_account_archive().await
 }
 
 #[tauri::command]
-pub fn scan_steam_wallpapers(custom_dir: Option<String>) -> SteamWallpaperScanResult {
-    scan_steam_wallpapers_service(custom_dir.as_deref())
+pub async fn scan_steam_wallpapers(
+    custom_dir: Option<String>,
+) -> Result<SteamWallpaperScanResult, String> {
+    async_runtime::spawn_blocking(move || scan_steam_wallpapers_service(custom_dir.as_deref()))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
-pub fn register_wallpaper_file(file_path: String) -> Result<RegisteredWallpaperMedia, String> {
-    register_wallpaper_file_service(&file_path).map_err(app_error)
+pub async fn register_wallpaper_file(
+    file_path: String,
+) -> Result<RegisteredWallpaperMedia, String> {
+    async_runtime::spawn_blocking(move || {
+        register_wallpaper_file_service(&file_path).map_err(app_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn list_custom_skins() -> Vec<CustomSkinFileEntry> {
-    list_custom_skins_service()
+pub async fn list_custom_skins() -> Vec<CustomSkinFileEntry> {
+    async_runtime::spawn_blocking(list_custom_skins_service)
+        .await
+        .unwrap_or_default()
 }
 
 #[tauri::command]
-pub fn save_custom_skin(raw_json: String) -> Result<CustomSkinFileEntry, String> {
-    save_custom_skin_service(&raw_json).map_err(app_error)
+pub async fn save_custom_skin(raw_json: String) -> Result<CustomSkinFileEntry, String> {
+    async_runtime::spawn_blocking(move || save_custom_skin_service(&raw_json).map_err(app_error))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn delete_custom_skin(id: String) -> Result<bool, String> {
-    delete_custom_skin_service(&id).map_err(app_error)
+pub async fn delete_custom_skin(id: String) -> Result<bool, String> {
+    async_runtime::spawn_blocking(move || delete_custom_skin_service(&id).map_err(app_error))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub fn open_skins_directory(app: AppHandle) -> Result<String, String> {
     let dir = skins_dir_path().map_err(app_error)?;
     let path_str = dir.to_string_lossy().to_string();
-    let _ = app.opener().open_path(&path_str, None::<&str>);
+    app.opener()
+        .open_path(&path_str, None::<&str>)
+        .map_err(|error| format!("无法打开皮肤目录：{error}"))?;
     Ok(path_str)
 }
 
 #[tauri::command]
-pub fn import_aramhex_cache(
+pub async fn import_aramhex_cache(
     file_path: String,
     puuid_hint: Option<String>,
     game_name_hint: Option<String>,
     tag_line_hint: Option<String>,
     sgp_server_id: Option<String>,
 ) -> Result<LocalArchiveImportResult, String> {
-    import_aramhex_cache_service(
-        &file_path,
-        puuid_hint.as_deref(),
-        game_name_hint.as_deref(),
-        tag_line_hint.as_deref(),
-        sgp_server_id.as_deref(),
-    )
-    .map_err(app_error)
+    async_runtime::spawn_blocking(move || {
+        import_aramhex_cache_service(
+            &file_path,
+            puuid_hint.as_deref(),
+            game_name_hint.as_deref(),
+            tag_line_hint.as_deref(),
+            sgp_server_id.as_deref(),
+        )
+        .map_err(app_error)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1603,12 +1716,6 @@ pub async fn start_player_elo_estimate_task(
         return Ok(status);
     }
 
-    if let Some(existing) = snapshot_player_elo_job(&job_id) {
-        if matches!(existing.status.as_str(), "pending" | "running") {
-            return Ok(existing);
-        }
-    }
-
     let pending_status = PlayerEloEstimateTaskStatus {
         job_id: job_id.clone(),
         status: "pending".to_string(),
@@ -1616,7 +1723,9 @@ pub async fn start_player_elo_estimate_task(
         result: None,
         error: None,
     };
-    store_player_elo_job(pending_status.clone());
+    if let Some(existing) = try_reserve_player_elo_job(pending_status.clone()) {
+        return Ok(existing);
+    }
 
     let spawn_job_id = job_id.clone();
     let spawn_sgp_server_id = sgp_server_id.clone();
@@ -2089,10 +2198,8 @@ fn normalize_search_name(value: &str) -> String {
 fn normalize_query_text(value: &str) -> String {
     value
         .trim()
-        .replace('＃', "#")
-        .replace('﹟', "#")
-        .replace('\u{FEFF}', "")
-        .replace('\u{200B}', "")
+        .replace(['＃', '﹟'], "#")
+        .replace(['\u{FEFF}', '\u{200B}'], "")
 }
 
 /// 实时战绩使用当前对局模式筛选历史记录，最多从近 150 场里凑 100 场。
@@ -2177,7 +2284,12 @@ fn filter_live_stats(
         .recent_games
         .iter()
         .filter(|game| {
-            game.game_duration >= LIVE_MIN_VALID_GAME_DURATION_SECONDS && queue_filter.matches(game)
+            let min_duration = if is_hex_aram_game(game.queue_id, &game.game_mode) {
+                LIVE_MIN_VALID_HEX_ARAM_DURATION_SECONDS
+            } else {
+                LIVE_MIN_VALID_GAME_DURATION_SECONDS
+            };
+            game.game_duration >= min_duration && queue_filter.matches(game)
         })
         .take(display_depth)
         .cloned()
@@ -2370,7 +2482,7 @@ async fn load_live_player_stats(
         };
         match loaded {
             Ok(stats) => {
-                let loaded_before_filter = stats.depth_loaded;
+                let loaded_before_filter = stats.raw_depth_loaded.unwrap_or(stats.depth_loaded);
                 let filtered = filter_live_stats(stats, queue_filter, display_depth);
                 let enough_games = filtered.recent_games.len() >= display_depth;
                 let reached_limit = scan_depth >= LIVE_MAX_SCAN_DEPTH;

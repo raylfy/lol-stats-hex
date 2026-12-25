@@ -255,10 +255,10 @@ impl Redactor {
         let user_directory = std::env::var("USERPROFILE")
             .ok()
             .filter(|path| !path.is_empty())
-            .map(|path| {
+            .and_then(|path| {
                 let native = regex::escape(&path);
                 let slash = regex::escape(&path.replace('\\', "/"));
-                Regex::new(&format!("(?i){native}|{slash}")).expect("user directory pattern")
+                Regex::new(&format!("(?i){native}|{slash}")).ok()
             });
         Self {
             credentials: Regex::new(r"(?i)\b(Basic|Bearer)\s+[A-Za-z0-9_~+./=-]+").unwrap(),
@@ -321,15 +321,6 @@ fn truncate(message: &mut String, limit: usize) {
     }
     message.truncate(end);
     message.push_str("...[已截断]");
-}
-
-pub(crate) fn redact_diagnostic_report(report: &str) -> String {
-    let redactor = Redactor::new();
-    report
-        .lines()
-        .map(|line| redactor.clean(line))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 pub(crate) fn start_session() -> Result<(), String> {
@@ -488,14 +479,6 @@ pub(crate) fn set_detailed(enabled: bool) -> Result<LogStatus, String> {
     logger.detail_until.store(deadline, Ordering::Relaxed);
     tracing::info!(target: "lol_stats::log", enabled, "详细日志设置已更新，开启后 10 分钟自动关闭");
     status()
-}
-
-pub(crate) fn hex(message: impl AsRef<str>) {
-    tracing::info!(target: "lol_stats::hex", "{}", message.as_ref());
-}
-
-pub(crate) fn hex_detail(message: impl FnOnce() -> String) {
-    tracing::debug!(target: "lol_stats::hex", "{}", message());
 }
 
 pub(crate) fn quick_bench(message: impl AsRef<str>) {

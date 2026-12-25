@@ -1,10 +1,28 @@
+use std::sync::LazyLock;
+
 use regex::Regex;
-use sysinfo::System;
+use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
 
 use super::error::{AppError, AppResult};
 use super::models::ClientAuth;
 
 const UX_PROCESS_NAME: &str = "LeagueClientUx.exe";
+
+static PORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--app-port=([0-9]+)").expect("valid port regex"));
+static AUTH_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--remoting-auth-token=([A-Za-z0-9_-]+)").expect("valid auth regex"));
+static PID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--app-pid=([0-9]+)").expect("valid pid regex"));
+static REGION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--region=([A-Za-z0-9_-]+)").expect("valid region regex"));
+static RSO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--rso_platform_id=([A-Za-z0-9_-]+)").expect("valid rso regex"));
+static RIOT_PORT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"--riotclient-app-port=([0-9]+)").expect("valid riot port regex"));
+static RIOT_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"--riotclient-auth-token=([A-Za-z0-9_-]+)").expect("valid riot auth regex")
+});
 
 /// 扫描正在运行的 LeagueClientUx.exe，并解析 LCU/RC 连接参数。
 ///
@@ -12,7 +30,11 @@ const UX_PROCESS_NAME: &str = "LeagueClientUx.exe";
 /// Tauri + Rust，因此在 Rust 侧实现同等能力：先尝试 sysinfo 暴露的命令行，
 /// 再通过 Windows 原生 API 读取目标进程的原始 CommandLine。
 pub fn discover_clients() -> AppResult<Vec<ClientAuth>> {
-    let system = System::new_all();
+    let system = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::OnlyIfNotSet),
+        ),
+    );
     let mut clients = Vec::new();
     let mut saw_ux = false;
 
@@ -73,17 +95,9 @@ fn capture(regex: &Regex, text: &str) -> Option<String> {
 /// 正则字段参考 LeagueAkari 的 `src/main/utils/ux-cmd.ts`。`--app-pid` 理论上存在，
 /// 但这里仍然接受外层枚举到的 pid 作为兜底。
 pub fn parse_ux_command_line(command_line: &str, fallback_pid: u32) -> Option<ClientAuth> {
-    let port_re = Regex::new(r"--app-port=([0-9]+)").ok()?;
-    let auth_re = Regex::new(r"--remoting-auth-token=([A-Za-z0-9_-]+)").ok()?;
-    let pid_re = Regex::new(r"--app-pid=([0-9]+)").ok()?;
-    let region_re = Regex::new(r"--region=([A-Za-z0-9_-]+)").ok()?;
-    let rso_re = Regex::new(r"--rso_platform_id=([A-Za-z0-9_-]+)").ok()?;
-    let riot_port_re = Regex::new(r"--riotclient-app-port=([0-9]+)").ok()?;
-    let riot_auth_re = Regex::new(r"--riotclient-auth-token=([A-Za-z0-9_-]+)").ok()?;
-
-    let port = capture(&port_re, command_line)?.parse::<u16>().ok()?;
-    let auth_token = capture(&auth_re, command_line)?;
-    let pid = capture(&pid_re, command_line)
+    let port = capture(&PORT_RE, command_line)?.parse::<u16>().ok()?;
+    let auth_token = capture(&AUTH_RE, command_line)?;
+    let pid = capture(&PID_RE, command_line)
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(fallback_pid);
 
@@ -92,10 +106,10 @@ pub fn parse_ux_command_line(command_line: &str, fallback_pid: u32) -> Option<Cl
         pid,
         ux_pid: fallback_pid,
         auth_token,
-        region: capture(&region_re, command_line).unwrap_or_default(),
-        rso_platform_id: capture(&rso_re, command_line).unwrap_or_default(),
-        riot_client_port: capture(&riot_port_re, command_line).and_then(|s| s.parse().ok()),
-        riot_client_auth_token: capture(&riot_auth_re, command_line),
+        region: capture(&REGION_RE, command_line).unwrap_or_default(),
+        rso_platform_id: capture(&RSO_RE, command_line).unwrap_or_default(),
+        riot_client_port: capture(&RIOT_PORT_RE, command_line).and_then(|s| s.parse().ok()),
+        riot_client_auth_token: capture(&RIOT_AUTH_RE, command_line),
         source: "process-command-line".to_string(),
     })
 }
@@ -132,7 +146,6 @@ mod tests {
 mod windows_command_line {
     use std::ffi::c_void;
     use std::mem::{size_of, MaybeUninit};
-    use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -195,7 +208,7 @@ mod windows_command_line {
 
     impl Drop for ProcessHandle {
         fn drop(&mut self) {
-            if self.0 != null_mut() {
+            if !self.0.is_null() {
                 unsafe {
                     CloseHandle(self.0);
                 }
@@ -225,7 +238,7 @@ mod windows_command_line {
     fn read_command_line_via_process_info(pid: u32) -> AppResult<String> {
         let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
 
-        if raw == null_mut() {
+        if raw.is_null() {
             return Err(AppError::Windows(format!(
                 "OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) 失败，pid={pid}，{}",
                 std::io::Error::last_os_error()
@@ -280,7 +293,7 @@ mod windows_command_line {
         let raw =
             unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) };
 
-        if raw == null_mut() {
+        if raw.is_null() {
             return Err(AppError::Windows(format!(
                 "OpenProcess(PROCESS_VM_READ) 失败，pid={pid}，{}",
                 std::io::Error::last_os_error()
@@ -303,7 +316,7 @@ mod windows_command_line {
             ));
         }
 
-        let unicode = unsafe { *(buffer.as_ptr() as *const UnicodeString) };
+        let unicode = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const UnicodeString) };
         if unicode.length == 0 || unicode.buffer.is_null() {
             return Ok(String::new());
         }
@@ -311,7 +324,8 @@ mod windows_command_line {
         let start = buffer.as_ptr() as usize;
         let end = start + buffer.len();
         let text_start = unicode.buffer as usize;
-        let text_end = text_start.saturating_add(unicode.length as usize);
+        let text_len = unicode.length as usize;
+        let text_end = text_start.saturating_add(text_len);
 
         if text_start < start || text_end > end {
             return Err(AppError::Windows(
@@ -319,9 +333,15 @@ mod windows_command_line {
             ));
         }
 
-        let units = unicode.length as usize / 2;
-        let text = unsafe { std::slice::from_raw_parts(unicode.buffer, units) };
-        Ok(String::from_utf16_lossy(text))
+        let offset = text_start - start;
+        let byte_slice = &buffer[offset..offset + text_len];
+        let units: Vec<u16> = byte_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_ne_bytes(*chunk))
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
     }
 
     fn query_process_basic_info(handle: HANDLE) -> AppResult<ProcessBasicInformation> {
@@ -390,12 +410,13 @@ mod windows_command_line {
             )
         };
 
-        if ok == 0 {
+        if ok == 0 || bytes_read < 2 {
             return Err(AppError::Windows(
                 "ReadProcessMemory 读取命令行失败".to_string(),
             ));
         }
 
-        Ok(String::from_utf16_lossy(&buffer))
+        let actual_units = (bytes_read / 2).min(buffer.len());
+        Ok(String::from_utf16_lossy(&buffer[..actual_units]))
     }
 }

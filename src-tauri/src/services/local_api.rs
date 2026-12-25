@@ -6,9 +6,9 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,8 +20,44 @@ const LOCAL_API_REQUEST_EVENT: &str = "local-api-request";
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(180);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
 const MAX_QUERY_TARGET_BYTES: usize = 4 * 1024;
 const MAX_GAME_COUNT: usize = 1000;
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct LocalApiConnectionGuard;
+
+impl Drop for LocalApiConnectionGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_connection() -> Option<LocalApiConnectionGuard> {
+    let mut current = ACTIVE_CONNECTIONS.load(Ordering::Acquire);
+    while current < MAX_CONCURRENT_CONNECTIONS {
+        match ACTIVE_CONNECTIONS.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(LocalApiConnectionGuard),
+            Err(actual) => current = actual,
+        }
+    }
+    None
+}
+
+struct InFlightGuard<'a>(&'a LocalApiState);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_request();
+    }
+}
 
 type BridgeResult = Result<Value, String>;
 
@@ -103,10 +139,8 @@ impl LocalApiState {
         if !self.try_begin_request() {
             return Err(LocalApiError::Busy);
         }
-
-        let result = self.dispatch_inner(app, request);
-        self.finish_request();
-        result
+        let _in_flight = InFlightGuard(self);
+        self.dispatch_inner(app, request)
     }
 
     fn dispatch_inner(
@@ -161,12 +195,29 @@ pub fn start_local_api_server(app: AppHandle, state: LocalApiState) -> Result<()
         .spawn(move || {
             for connection in listener.incoming() {
                 match connection {
-                    Ok(stream) => {
+                    Ok(mut stream) => {
+                        let Some(guard) = try_acquire_connection() else {
+                            write_json(
+                                &mut stream,
+                                503,
+                                json!({
+                                    "ok": false,
+                                    "error": {
+                                        "code": "too_many_connections",
+                                        "message": "本地接口并发连接数过多，请稍后重试",
+                                    }
+                                }),
+                            );
+                            continue;
+                        };
                         let app = app.clone();
                         let state = state.clone();
                         let _ = thread::Builder::new()
                             .name("lol-stats-local-api-client".to_string())
-                            .spawn(move || handle_connection(stream, app, state));
+                            .spawn(move || {
+                                let _guard = guard;
+                                handle_connection(stream, app, state);
+                            });
                     }
                     Err(error) => {
                         tracing::warn!(target: "lol_stats::local_api", %error, "接收连接失败");
@@ -179,26 +230,39 @@ pub fn start_local_api_server(app: AppHandle, state: LocalApiState) -> Result<()
     Ok(())
 }
 
+fn is_allowed_local_host(host: Option<&str>) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == LOCAL_API_ADDRESS || lower == "localhost:17390"
+}
+
 fn handle_connection(mut stream: TcpStream, app: AppHandle, state: LocalApiState) {
     let _ = stream.set_read_timeout(Some(HEADER_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HEADER_TIMEOUT));
 
-    let response = read_http_request(&stream).and_then(|request| match request.path.as_str() {
-        "/health" => Ok(json!({
-            "ok": true,
-            "apiVersion": 1,
-            "address": LOCAL_API_ADDRESS,
-            "ready": state.frontend_ready(),
-        })),
-        "/v1/player-history" => {
-            if request.origin.is_some() {
-                return Err(LocalApiError::Forbidden);
-            }
-            let mut local_request = parse_player_history_request(&request.query)?;
-            local_request.request_id = state.next_request_id();
-            state.dispatch(&app, local_request)
+    let response = read_http_request(&stream).and_then(|request| {
+        if !is_allowed_local_host(request.host.as_deref()) || request.sec_fetch_site.is_some() {
+            return Err(LocalApiError::Forbidden);
         }
-        _ => Err(LocalApiError::NotFound),
+        match request.path.as_str() {
+            "/health" => Ok(json!({
+                "ok": true,
+                "apiVersion": 1,
+                "address": LOCAL_API_ADDRESS,
+                "ready": state.frontend_ready(),
+            })),
+            "/v1/player-history" => {
+                if request.origin.is_some() {
+                    return Err(LocalApiError::Forbidden);
+                }
+                let mut local_request = parse_player_history_request(&request.query)?;
+                local_request.request_id = state.next_request_id();
+                state.dispatch(&app, local_request)
+            }
+            _ => Err(LocalApiError::NotFound),
+        }
     });
 
     match response {
@@ -220,7 +284,9 @@ fn handle_connection(mut stream: TcpStream, app: AppHandle, state: LocalApiState
 struct HttpRequest {
     path: String,
     query: String,
+    host: Option<String>,
     origin: Option<String>,
+    sec_fetch_site: Option<String>,
 }
 
 fn read_http_request(stream: &TcpStream) -> Result<HttpRequest, LocalApiError> {
@@ -243,16 +309,28 @@ fn read_http_request(stream: &TcpStream) -> Result<HttpRequest, LocalApiError> {
         return Err(LocalApiError::BadRequest("请求格式无效".to_string()));
     }
 
+    let mut host = None;
     let mut origin = None;
+    let mut sec_fetch_site = None;
+    let mut header_count = 0usize;
     loop {
         let mut line = String::new();
         read_limited_line(&mut reader, &mut line)?;
         if line.trim().is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(LocalApiError::BadRequest("请求头数量过多".to_string()));
+        }
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("origin") {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("host") {
+                host = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("origin") {
                 origin = Some(value.trim().to_string());
+            } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+                sec_fetch_site = Some(value.trim().to_string());
             }
         }
     }
@@ -261,7 +339,9 @@ fn read_http_request(stream: &TcpStream) -> Result<HttpRequest, LocalApiError> {
     Ok(HttpRequest {
         path: path.to_string(),
         query: query.to_string(),
+        host,
         origin,
+        sec_fetch_site,
     })
 }
 
@@ -270,6 +350,8 @@ fn read_limited_line(
     line: &mut String,
 ) -> Result<(), LocalApiError> {
     let bytes = reader
+        .by_ref()
+        .take((MAX_HEADER_LINE_BYTES + 1) as u64)
         .read_line(line)
         .map_err(|error| LocalApiError::BadRequest(format!("读取请求失败：{error}")))?;
     if bytes == 0 {
@@ -320,10 +402,12 @@ fn parse_query(query: &str) -> Result<HashMap<String, String>, LocalApiError> {
     let mut params = HashMap::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = urlencoding::decode(key)
+        let key_norm = key.replace('+', " ");
+        let value_norm = value.replace('+', " ");
+        let key = urlencoding::decode(&key_norm)
             .map_err(|_| LocalApiError::BadRequest("查询参数编码无效".to_string()))?
             .into_owned();
-        let value = urlencoding::decode(value)
+        let value = urlencoding::decode(&value_norm)
             .map_err(|_| LocalApiError::BadRequest("查询参数编码无效".to_string()))?
             .into_owned();
         params.insert(key, value);
@@ -496,5 +580,18 @@ mod tests {
             "gameName=a&tagLine=1&server=TENCENT_HN1&mode=all&count=1001",
         );
         assert!(matches!(invalid_count, Err(LocalApiError::BadRequest(_))));
+    }
+
+    #[test]
+    fn host_guard_and_plus_space_query_decoding() {
+        assert!(is_allowed_local_host(Some("127.0.0.1:17390")));
+        assert!(is_allowed_local_host(Some("LOCALHOST:17390")));
+        assert!(!is_allowed_local_host(Some("evil.example:17390")));
+        assert!(!is_allowed_local_host(Some("127.0.0.1:9999")));
+        assert!(!is_allowed_local_host(None));
+
+        let params = parse_query("gameName=Hello+World&tagLine=123+4").expect("应解码 + 为空格");
+        assert_eq!(params.get("gameName").map(String::as_str), Some("Hello World"));
+        assert_eq!(params.get("tagLine").map(String::as_str), Some("123 4"));
     }
 }

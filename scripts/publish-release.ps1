@@ -403,7 +403,12 @@ try {
         }
     }
 
-    $assetPath = Join-Path $repoRoot "src-tauri\target\release\bundle\nsis\lol-stats_${version}_x64-setup.exe"
+    $cargoTargetDir = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR
+    } else {
+        Join-Path $repoRoot "src-tauri\target"
+    }
+    $assetPath = Join-Path $cargoTargetDir "release\bundle\nsis\lol-stats_${version}_x64-setup.exe"
     $tag = "v$version"
     $title = if ([string]::IsNullOrWhiteSpace([string]$manifest.title)) { "LOL Stats $version" } else { [string]$manifest.title }
 

@@ -1,3 +1,4 @@
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt};
@@ -16,6 +17,37 @@ const USER_AGENT: &str = "LeagueOfLegendsClient/14.13.596.7996 (rcp-be-lol-match
 const MAX_RETRIES: usize = 3;
 const LOSER_FIRST_TOWER_DETAILS_CONCURRENCY: usize = 4;
 const STOMP_MAX_GAME_DURATION_SECONDS: i64 = 16 * 60;
+
+static SHARED_SGP_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+    Client::builder()
+        .use_rustls_tls()
+        .no_proxy()
+        .timeout(Duration::from_secs(14))
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+fn shared_sgp_http_client() -> AppResult<Client> {
+    SHARED_SGP_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|error| AppError::SgpUnavailable(format!("初始化 SGP HTTP 客户端失败：{error}")))
+}
+
+fn sanitize_puuid_path_segment(puuid: &str) -> AppResult<String> {
+    let trimmed = puuid.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | '?' | '#' | '%'))
+    {
+        return Err(AppError::InvalidInput("玩家 PUUID 格式无效".to_string()));
+    }
+    Ok(urlencoding::encode(trimmed).into_owned())
+}
 
 /// 国服 SGP（Service Gateway Proxy）深战绩客户端。
 ///
@@ -43,13 +75,7 @@ impl SgpClient {
             .league_session_token()
             .await
             .unwrap_or_else(|_| access_token.clone());
-        let http = Client::builder()
-            .use_rustls_tls()
-            .danger_accept_invalid_certs(true)
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(14))
-            .build()
-            .map_err(AppError::Http)?;
+        let http = shared_sgp_http_client()?;
 
         Ok(Self {
             http,
@@ -61,11 +87,12 @@ impl SgpClient {
     }
 
     pub async fn ranked_stats(&self, puuid: &str) -> AppResult<RankedStatsResponse> {
+        let safe_puuid = sanitize_puuid_path_segment(puuid)?;
         let response = self
             .http
             .get(format!(
                 "{}/leagues-ledge/v2/rankedStats/puuid/{}",
-                self.base_url, puuid
+                self.base_url, safe_puuid
             ))
             .header(
                 "Authorization",
@@ -136,6 +163,18 @@ impl SgpClient {
     ) -> AppResult<Vec<Game>> {
         self.match_history_internal(puuid, start_index, count, true)
             .await
+            .map(|(_, games)| games)
+    }
+
+    /// 返回 `(raw_envelopes_len, parsed_games)`，供分页循环用原始返回条数判断是否到尾页。
+    pub(crate) async fn match_history_page(
+        &self,
+        puuid: &str,
+        start_index: usize,
+        count: usize,
+    ) -> AppResult<(usize, Vec<Game>)> {
+        self.match_history_internal(puuid, start_index, count, true)
+            .await
     }
 
     /// 读取摘要列表，但跳过逐局 DETAILS 补全。
@@ -150,6 +189,7 @@ impl SgpClient {
     ) -> AppResult<Vec<Game>> {
         self.match_history_internal(puuid, start_index, count, false)
             .await
+            .map(|(_, games)| games)
     }
 
     async fn match_history_internal(
@@ -158,7 +198,8 @@ impl SgpClient {
         start_index: usize,
         count: usize,
         enrich_details: bool,
-    ) -> AppResult<Vec<Game>> {
+    ) -> AppResult<(usize, Vec<Game>)> {
+        let safe_puuid = sanitize_puuid_path_segment(puuid)?;
         let mut last_status = None;
         let mut last_error = None;
 
@@ -167,7 +208,7 @@ impl SgpClient {
                 .http
                 .get(format!(
                     "{}/match-history-query/v1/products/lol/player/{}/SUMMARY",
-                    self.base_url, puuid
+                    self.base_url, safe_puuid
                 ))
                 .header("Authorization", format!("Bearer {}", self.access_token))
                 .header("User-Agent", USER_AGENT)
@@ -245,7 +286,7 @@ impl SgpClient {
         puuid: &str,
         count: usize,
         enrich_details: bool,
-    ) -> AppResult<Vec<Game>> {
+    ) -> AppResult<(usize, Vec<Game>)> {
         if response.status() == StatusCode::NOT_FOUND {
             return Err(AppError::PlayerNotFound(puuid.to_string()));
         }
@@ -258,6 +299,7 @@ impl SgpClient {
         }
 
         let history = parse_sgp_json::<SgpMatchHistoryResponse>(response, "SGP 深战绩").await?;
+        let raw_count = history.games.len();
 
         let games = history
             .games
@@ -267,9 +309,9 @@ impl SgpClient {
             .collect();
 
         if enrich_details {
-            Ok(self.enrich_loser_first_tower_times(games).await)
+            Ok((raw_count, self.enrich_loser_first_tower_times(games).await))
         } else {
-            Ok(games)
+            Ok((raw_count, games))
         }
     }
 
@@ -1051,8 +1093,8 @@ fn sgp_game_json_to_lcu_game(game: SgpGameJson) -> Game {
 
 /// 将单条原始 SGP 缓存 JSON（支持 `{ "json": {...} }` 封装或直接游戏对象）转换为统一 `Game`。
 pub(crate) fn parse_raw_sgp_game_value(value: &Value) -> Option<Game> {
-    if let Ok(envelope) = serde_json::from_value::<SgpGameEnvelope>(value.clone()) {
-        if let Some(json) = envelope.json {
+    if let Some(inner) = value.get("json").filter(|entry| entry.is_object()) {
+        if let Ok(json) = serde_json::from_value::<SgpGameJson>(inner.clone()) {
             let game = sgp_game_json_to_lcu_game(json);
             if game.game_id != 0 {
                 return Some(game);
@@ -1236,13 +1278,17 @@ mod tests {
     use serde_json::json;
 
     fn sample_one_tower_loss() -> Game {
-        let mut winner = Participant::default();
-        winner.team_id = 100;
+        let mut winner = Participant {
+            team_id: 100,
+            ..Default::default()
+        };
         winner.stats.win = true;
         winner.stats.first_turret_killed_time = Some(300.0);
 
-        let mut loser = Participant::default();
-        loser.team_id = 200;
+        let mut loser = Participant {
+            team_id: 200,
+            ..Default::default()
+        };
         loser.stats.win = false;
 
         Game {

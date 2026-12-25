@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use base64::Engine;
@@ -20,8 +21,9 @@ use super::models::{
 };
 use super::sgp::parse_raw_sgp_game_value;
 use super::stats::{
-    analyze_games, cache_db_path, clear_in_memory_stats_cache, normalize_depth, open_cache_db,
-    read_db_cached_games, store_db_cached_games, unix_time_ms, StatsCacheKey,
+    analyze_games, cache_db_path, clear_in_memory_stats_cache, invalidate_db_stats_cache,
+    normalize_depth, normalize_puuid, open_cache_db, read_db_cached_games, store_db_cached_games,
+    unix_time_ms, StatsCacheKey,
 };
 
 const DEFAULT_OFFLINE_SERVER_ID: &str = "TENCENT_HN1";
@@ -31,14 +33,16 @@ const CDRAGON_DEFAULT_BASE: &str =
     "https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/default";
 
 pub fn upsert_local_profile(sgp_server_id: &str, summoner: &SummonerInfo, is_self: bool) {
-    let puuid = summoner.puuid.trim();
+    let puuid = normalize_puuid(&summoner.puuid);
     if puuid.is_empty() {
         return;
     }
     let Some(conn) = open_cache_db() else {
         return;
     };
-    let Ok(summoner_json) = serde_json::to_string(summoner) else {
+    let mut normalized_summoner = summoner.clone();
+    normalized_summoner.puuid = puuid.clone();
+    let Ok(summoner_json) = serde_json::to_string(&normalized_summoner) else {
         return;
     };
     let now_ms = unix_time_ms();
@@ -70,7 +74,7 @@ pub fn upsert_local_profile(sgp_server_id: &str, summoner: &SummonerInfo, is_sel
         "#,
         params![
             server_id,
-            puuid,
+            &puuid,
             summoner.game_name.trim(),
             summoner.tag_line.trim(),
             summoner.display_name.trim(),
@@ -84,57 +88,103 @@ pub fn upsert_local_profile(sgp_server_id: &str, summoner: &SummonerInfo, is_sel
 }
 
 pub fn delete_local_profile(puuid: &str, sgp_server_id: Option<&str>) -> AppResult<usize> {
-    let puuid = puuid.trim();
+    let puuid = normalize_puuid(puuid);
     if puuid.is_empty() {
         return Err(AppError::InvalidInput("缺少玩家 PUUID".to_string()));
     }
-    let conn = open_cache_db()
+    let mut conn = open_cache_db()
         .ok_or_else(|| AppError::LcuUnavailable("无法打开本地战绩数据库".to_string()))?;
     let server = sgp_server_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_uppercase());
 
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| AppError::LcuUnavailable(format!("开启删除存档事务失败：{err}")))?;
+
     let deleted_links: usize = if let Some(ref srv) = server {
-        let count: i64 = conn
+        let count: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM player_match_index WHERE sgp_server_id = ?1 AND puuid = ?2",
-                params![srv, puuid],
+                "SELECT COUNT(*) FROM player_match_index WHERE sgp_server_id = ?1 AND lower(puuid) = ?2",
+                params![srv, &puuid],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
-        let _ = conn.execute(
-            "DELETE FROM local_profiles WHERE sgp_server_id = ?1 AND puuid = ?2",
-            params![srv, puuid],
-        );
-        let _ = conn.execute(
-            "DELETE FROM player_match_index WHERE sgp_server_id = ?1 AND puuid = ?2",
-            params![srv, puuid],
-        );
-        let _ = conn.execute(
-            "DELETE FROM stats_cache WHERE sgp_server_id = ?1 AND puuid = ?2",
-            params![srv, puuid],
-        );
+            .map_err(|err| AppError::LcuUnavailable(format!("统计玩家存档对局失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM local_profiles WHERE sgp_server_id = ?1 AND lower(puuid) = ?2",
+            params![srv, &puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家档案失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM player_match_index WHERE sgp_server_id = ?1 AND lower(puuid) = ?2",
+            params![srv, &puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家对局索引失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM stats_cache WHERE sgp_server_id = ?1 AND lower(puuid) = ?2",
+            params![srv, &puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家统计缓存失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM quick_player_cache WHERE sgp_server_id = ?1 AND lower(puuid) = ?2",
+            params![srv, &puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除快捷玩家缓存失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM quick_match_cache WHERE sgp_server_id = ?1 AND lower(puuid) = ?2",
+            params![srv, &puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除快捷对局缓存失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM player_elo_cache WHERE sgp_server_id = ?1 AND lower(puuid) = ?2",
+            params![srv, &puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家 ELO 缓存失败：{err}")))?;
         count.max(0) as usize
     } else {
-        let count: i64 = conn
+        let count: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM player_match_index WHERE puuid = ?1",
-                params![puuid],
+                "SELECT COUNT(*) FROM player_match_index WHERE lower(puuid) = ?1",
+                params![&puuid],
                 |row| row.get(0),
             )
-            .unwrap_or(0);
-        let _ = conn.execute("DELETE FROM local_profiles WHERE puuid = ?1", params![puuid]);
-        let _ = conn.execute(
-            "DELETE FROM player_match_index WHERE puuid = ?1",
-            params![puuid],
-        );
-        let _ = conn.execute("DELETE FROM stats_cache WHERE puuid = ?1", params![puuid]);
+            .map_err(|err| AppError::LcuUnavailable(format!("统计玩家存档对局失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM local_profiles WHERE lower(puuid) = ?1",
+            params![&puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家档案失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM player_match_index WHERE lower(puuid) = ?1",
+            params![&puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家对局索引失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM stats_cache WHERE lower(puuid) = ?1",
+            params![&puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家统计缓存失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM quick_player_cache WHERE lower(puuid) = ?1",
+            params![&puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除快捷玩家缓存失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM quick_match_cache WHERE lower(puuid) = ?1",
+            params![&puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除快捷对局缓存失败：{err}")))?;
+        tx.execute(
+            "DELETE FROM player_elo_cache WHERE lower(puuid) = ?1",
+            params![&puuid],
+        )
+        .map_err(|err| AppError::LcuUnavailable(format!("删除玩家 ELO 缓存失败：{err}")))?;
         count.max(0) as usize
     };
 
     // 清理不再被任何已存档角色引用的孤立对局记录
-    let _ = conn.execute(
+    tx.execute(
         r#"
         DELETE FROM match_cache
         WHERE NOT EXISTS (
@@ -144,7 +194,12 @@ pub fn delete_local_profile(puuid: &str, sgp_server_id: Option<&str>) -> AppResu
         )
         "#,
         [],
-    );
+    )
+    .map_err(|err| AppError::LcuUnavailable(format!("清理孤立对局缓存失败：{err}")))?;
+
+    tx.commit()
+        .map_err(|err| AppError::LcuUnavailable(format!("提交删除存档事务失败：{err}")))?;
+
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     clear_in_memory_stats_cache();
     Ok(deleted_links)
@@ -233,14 +288,14 @@ pub fn load_local_archive_stats(
     depth: usize,
 ) -> AppResult<PlayerStatsResponse> {
     let depth = normalize_depth(depth);
-    let puuid = puuid.trim();
+    let puuid = normalize_puuid(puuid);
     if puuid.is_empty() {
         return Err(AppError::InvalidInput("缺少玩家 PUUID".to_string()));
     }
 
     let profiles = list_local_profiles();
     let matched_profile = profiles.iter().find(|profile| {
-        profile.puuid.eq_ignore_ascii_case(puuid)
+        profile.puuid.eq_ignore_ascii_case(&puuid)
             && sgp_server_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -254,16 +309,16 @@ pub fn load_local_archive_stats(
             sgp_server_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
+                .map(|s| s.to_ascii_uppercase())
         })
-        .or_else(|| resolve_server_from_index(puuid))
+        .or_else(|| resolve_server_from_index(&puuid))
         .unwrap_or_else(|| DEFAULT_OFFLINE_SERVER_ID.to_string());
 
     let key = StatsCacheKey {
         sgp_server_id: resolved_server,
         puuid: matched_profile
-            .map(|profile| profile.puuid.clone())
-            .unwrap_or_else(|| puuid.to_string()),
+            .map(|profile| normalize_puuid(&profile.puuid))
+            .unwrap_or(puuid),
         depth,
     };
 
@@ -520,7 +575,25 @@ pub fn import_aramhex_cache(
     }
     let raw_text = fs::read_to_string(trimmed)
         .map_err(|err| AppError::InvalidInput(format!("无法读取缓存文件：{err}")))?;
-    let parsed: Value = serde_json::from_str(&raw_text)
+    import_aramhex_cache_from_text(
+        trimmed,
+        &raw_text,
+        puuid_hint,
+        game_name_hint,
+        tag_line_hint,
+        sgp_server_id,
+    )
+}
+
+fn import_aramhex_cache_from_text(
+    source_path: &str,
+    raw_text: &str,
+    puuid_hint: Option<&str>,
+    game_name_hint: Option<&str>,
+    tag_line_hint: Option<&str>,
+    sgp_server_id: Option<&str>,
+) -> AppResult<LocalArchiveImportResult> {
+    let parsed: Value = serde_json::from_str(raw_text)
         .map_err(|err| AppError::InvalidInput(format!("缓存 JSON 解析失败：{err}")))?;
 
     let raw_games = if let Some(arr) = parsed.as_array() {
@@ -546,13 +619,13 @@ pub fn import_aramhex_cache(
     }
 
     let owner_puuid = puuid_hint
-        .map(str::trim)
+        .map(normalize_puuid)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .or_else(|| infer_owner_puuid(&games))
         .ok_or_else(|| AppError::InvalidInput("无法从缓存中识别玩家 PUUID".to_string()))?;
 
     let mut summoner = summoner_from_games(&games, &owner_puuid);
+    summoner.puuid = owner_puuid.clone();
     if let Some(name) = game_name_hint.map(str::trim).filter(|s| !s.is_empty()) {
         summoner.game_name = name.to_string();
     }
@@ -577,13 +650,15 @@ pub fn import_aramhex_cache(
 
     let stored = store_db_cached_games(&key, &games);
     upsert_local_profile(&server_id, &summoner, true);
+    invalidate_db_stats_cache(Some(&server_id), Some(&owner_puuid));
+    clear_in_memory_stats_cache();
 
     Ok(LocalArchiveImportResult {
         imported_games: games.len(),
         total_archived_games: stored.available,
         puuid: owner_puuid,
         sgp_server_id: server_id,
-        source_path: trimmed.to_string(),
+        source_path: source_path.to_string(),
     })
 }
 
@@ -617,13 +692,18 @@ pub fn export_local_archive_backup() -> AppResult<LocalArchiveBackupResult> {
         .map_err(|err| AppError::LcuUnavailable(format!("读取本地存档失败：{err}")))?;
 
     let mut matches = Vec::<LocalArchiveBackupMatch>::new();
+    let mut skipped_corrupt = 0usize;
     for row in rows.flatten() {
-        if let Ok(game) = serde_json::from_str::<Game>(&row.1) {
-            matches.push(LocalArchiveBackupMatch {
+        match serde_json::from_str::<Game>(&row.1) {
+            Ok(game) => matches.push(LocalArchiveBackupMatch {
                 sgp_server_id: row.0,
                 game,
-            });
+            }),
+            Err(_) => skipped_corrupt += 1,
         }
+    }
+    if skipped_corrupt > 0 {
+        tracing::warn!(skipped_corrupt, "导出本地存档备份时跳过损坏的对局记录");
     }
 
     let db_path = cache_db_path()
@@ -634,8 +714,9 @@ pub fn export_local_archive_backup() -> AppResult<LocalArchiveBackupResult> {
         .join("backups");
     fs::create_dir_all(&backup_dir)?;
 
-    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
     let dest = backup_dir.join(format!("lol-stats-archive-{ts}.json"));
+    let temp = backup_dir.join(format!("lol-stats-archive-{ts}.tmp.json"));
     let match_count = matches.len();
     let profile_count = profiles.len();
     let payload = LocalArchiveBackupFile {
@@ -646,7 +727,11 @@ pub fn export_local_archive_backup() -> AppResult<LocalArchiveBackupResult> {
     };
     let serialized = serde_json::to_string(&payload)
         .map_err(|err| AppError::LcuUnavailable(format!("序列化备份失败：{err}")))?;
-    fs::write(&dest, serialized.as_bytes())?;
+    if let Err(err) = fs::write(&temp, serialized.as_bytes()).and_then(|()| fs::rename(&temp, &dest))
+    {
+        let _ = fs::remove_file(&temp);
+        return Err(err.into());
+    }
     let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
 
     Ok(LocalArchiveBackupResult {
@@ -683,38 +768,39 @@ pub fn import_local_archive_backup(file_path: &str) -> AppResult<LocalArchiveImp
             let mut last_available = 0usize;
             for (server_id, games) in by_server {
                 total_imported += games.len();
-                let mut per_puuid = HashMap::<String, Vec<Game>>::new();
-                for game in &games {
+                let mut per_puuid_indices = HashMap::<String, Vec<usize>>::new();
+                for (index, game) in games.iter().enumerate() {
                     for ident in &game.participant_identities {
-                        let p = ident.player.puuid.trim();
+                        let p = normalize_puuid(&ident.player.puuid);
                         if !p.is_empty() {
-                            per_puuid
-                                .entry(p.to_string())
-                                .or_default()
-                                .push(game.clone());
+                            per_puuid_indices.entry(p).or_default().push(index);
                         }
                     }
                 }
+                let mut server_had_profile = false;
                 for profile in backup
                     .profiles
                     .iter()
                     .filter(|p| normalized_server(Some(&p.sgp_server_id)) == server_id)
                 {
-                    if let Some(pgames) = per_puuid.get(&profile.puuid) {
+                    let profile_puuid = normalize_puuid(&profile.puuid);
+                    if let Some(indices) = per_puuid_indices.get(&profile_puuid) {
+                        let pgames: Vec<Game> = indices.iter().map(|&idx| games[idx].clone()).collect();
                         let key = StatsCacheKey {
                             sgp_server_id: server_id.clone(),
-                            puuid: profile.puuid.clone(),
+                            puuid: profile_puuid.clone(),
                             depth: normalize_depth(pgames.len()),
                         };
-                        let stored = store_db_cached_games(&key, pgames);
+                        let stored = store_db_cached_games(&key, &pgames);
+                        server_had_profile = true;
                         if profile.is_self || last_puuid.is_empty() {
-                            last_puuid = profile.puuid.clone();
+                            last_puuid = profile_puuid;
                             last_server = server_id.clone();
                             last_available = stored.available;
                         }
                     }
                 }
-                if last_puuid.is_empty() {
+                if !server_had_profile {
                     if let Some(inferred) = infer_owner_puuid(&games) {
                         let key = StatsCacheKey {
                             sgp_server_id: server_id.clone(),
@@ -724,12 +810,16 @@ pub fn import_local_archive_backup(file_path: &str) -> AppResult<LocalArchiveImp
                         let stored = store_db_cached_games(&key, &games);
                         let summoner = summoner_from_games(&games, &inferred);
                         upsert_local_profile(&server_id, &summoner, true);
-                        last_puuid = inferred;
-                        last_server = server_id;
-                        last_available = stored.available;
+                        if last_puuid.is_empty() {
+                            last_puuid = inferred;
+                            last_server = server_id;
+                            last_available = stored.available;
+                        }
                     }
                 }
             }
+            invalidate_db_stats_cache(None, None);
+            clear_in_memory_stats_cache();
             return Ok(LocalArchiveImportResult {
                 imported_games: total_imported,
                 total_archived_games: last_available,
@@ -740,7 +830,7 @@ pub fn import_local_archive_backup(file_path: &str) -> AppResult<LocalArchiveImp
         }
     }
 
-    import_aramhex_cache(trimmed, None, None, None, None)
+    import_aramhex_cache_from_text(trimmed, &raw_text, None, None, None, None)
 }
 
 pub fn local_archive_dir_path() -> AppResult<String> {
@@ -754,20 +844,27 @@ pub fn local_archive_dir_path() -> AppResult<String> {
 }
 
 pub fn clear_local_match_archive() -> AppResult<usize> {
-    let conn = open_cache_db()
+    let mut conn = open_cache_db()
         .ok_or_else(|| AppError::LcuUnavailable("无法打开本地战绩数据库".to_string()))?;
-    let deleted = count_table(&conn, "match_cache");
-    let _ = conn.execute_batch(
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| AppError::LcuUnavailable(format!("开启清空存档事务失败：{err}")))?;
+    let deleted = count_table(&tx, "match_cache");
+    tx.execute_batch(
         r#"
         DELETE FROM match_cache;
         DELETE FROM player_match_index;
         DELETE FROM stats_cache;
         DELETE FROM quick_player_cache;
         DELETE FROM quick_match_cache;
+        DELETE FROM player_elo_cache;
         DELETE FROM local_profiles;
-        PRAGMA wal_checkpoint(TRUNCATE);
         "#,
-    );
+    )
+    .map_err(|err| AppError::LcuUnavailable(format!("清空本地存档失败：{err}")))?;
+    tx.commit()
+        .map_err(|err| AppError::LcuUnavailable(format!("提交清空存档事务失败：{err}")))?;
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     clear_in_memory_stats_cache();
     Ok(deleted)
 }
@@ -789,9 +886,10 @@ fn count_table(conn: &rusqlite::Connection, table: &str) -> usize {
 
 fn resolve_server_from_index(puuid: &str) -> Option<String> {
     let conn = open_cache_db()?;
+    let normalized = normalize_puuid(puuid);
     conn.query_row(
         "SELECT sgp_server_id FROM player_match_index WHERE puuid = ?1 GROUP BY sgp_server_id ORDER BY COUNT(*) DESC LIMIT 1",
-        params![puuid],
+        params![normalized],
         |row| row.get::<_, String>(0),
     )
     .optional()
@@ -803,9 +901,9 @@ fn infer_owner_puuid(games: &[Game]) -> Option<String> {
     let mut freq = HashMap::<String, usize>::new();
     for game in games {
         for ident in &game.participant_identities {
-            let p = ident.player.puuid.trim();
+            let p = normalize_puuid(&ident.player.puuid);
             if !p.is_empty() {
-                *freq.entry(p.to_string()).or_insert(0) += 1;
+                *freq.entry(p).or_insert(0) += 1;
             }
         }
     }
@@ -905,23 +1003,33 @@ pub(crate) fn infer_server_id_from_cache(parsed: &Value, raw_games: &[Value]) ->
 
 pub(crate) fn cdragon_url_for_lcu_path(path: &str) -> Option<String> {
     let trimmed = path.trim();
-    if trimmed.contains("..") {
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || matches!(ch, '\\' | '?' | '#' | '%'))
+    {
         return None;
     }
     let rel = trimmed.strip_prefix("/lol-game-data/assets/")?;
     let rel = rel.trim_start_matches('/');
-    if rel.is_empty() {
+    if rel.is_empty() || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
         return None;
     }
     Some(format!("{CDRAGON_DEFAULT_BASE}/{}", rel.to_ascii_lowercase()))
 }
 
-fn cdragon_http_client() -> AppResult<reqwest::Client> {
+static CDRAGON_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(12))
         .user_agent("lol-stats-offline-archive/1.0")
         .build()
-        .map_err(AppError::Http)
+        .map_err(|error| error.to_string())
+});
+
+fn cdragon_http_client() -> AppResult<reqwest::Client> {
+    CDRAGON_HTTP_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|error| AppError::LcuUnavailable(format!("初始化 CDragon HTTP 客户端失败：{error}")))
 }
 
 pub async fn fetch_cdragon_champions() -> AppResult<Vec<ChampionSummaryItem>> {

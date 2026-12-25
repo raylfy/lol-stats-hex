@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use base64::Engine;
+use futures::stream::{self, StreamExt};
 use reqwest::{header::CONTENT_TYPE, Client, StatusCode};
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -23,7 +25,7 @@ fn basic_auth_header(token: &str) -> String {
     format!("Basic {encoded}")
 }
 
-fn https_client() -> AppResult<Client> {
+static LOCAL_HTTPS_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
     // LCU/RC 使用本地自签名证书。只允许访问 127.0.0.1，证书校验在这里放宽。
     reqwest::Client::builder()
         .use_rustls_tls()
@@ -31,7 +33,29 @@ fn https_client() -> AppResult<Client> {
         .no_proxy()
         .timeout(std::time::Duration::from_secs(14))
         .build()
-        .map_err(AppError::Http)
+        .map_err(|error| error.to_string())
+});
+
+fn https_client() -> AppResult<Client> {
+    LOCAL_HTTPS_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|error| AppError::LcuUnavailable(format!("初始化本地 HTTPS 客户端失败：{error}")))
+}
+
+fn sanitize_lcu_puuid(puuid: &str) -> AppResult<String> {
+    let trimmed = puuid.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\' | '?' | '#' | '%'))
+    {
+        return Err(AppError::InvalidInput("玩家 PUUID 格式无效".to_string()));
+    }
+    Ok(urlencoding::encode(trimmed).into_owned())
 }
 
 #[derive(Clone)]
@@ -215,7 +239,8 @@ impl LcuClient {
     }
 
     pub async fn summoner_by_puuid(&self, puuid: &str) -> AppResult<SummonerInfo> {
-        self.get_json(&format!("/lol-summoner/v2/summoners/puuid/{puuid}"))
+        let safe_puuid = sanitize_lcu_puuid(puuid)?;
+        self.get_json(&format!("/lol-summoner/v2/summoners/puuid/{safe_puuid}"))
             .await
     }
 
@@ -226,7 +251,8 @@ impl LcuClient {
     }
 
     pub async fn ranked_stats(&self, puuid: &str) -> AppResult<RankedStatsResponse> {
-        self.get_json(&format!("/lol-ranked/v1/ranked-stats/{puuid}"))
+        let safe_puuid = sanitize_lcu_puuid(puuid)?;
+        self.get_json(&format!("/lol-ranked/v1/ranked-stats/{safe_puuid}"))
             .await
     }
 
@@ -299,19 +325,15 @@ impl LcuClient {
         self.get_optional_json("/lol-champ-select/v1/session").await
     }
 
-    pub async fn subset_champion_list(&self) -> AppResult<Option<Vec<u32>>> {
-        self.get_optional_json("/lol-lobby-team-builder/champ-select/v1/subset-champion-list")
-            .await
-    }
-
     pub async fn match_history(
         &self,
         puuid: &str,
         begin_index: usize,
         end_index: usize,
     ) -> AppResult<MatchHistoryResponse> {
+        let safe_puuid = sanitize_lcu_puuid(puuid)?;
         self.get_json(&format!(
-            "/lol-match-history/v1/products/lol/{puuid}/matches?begIndex={begin_index}&endIndex={end_index}"
+            "/lol-match-history/v1/products/lol/{safe_puuid}/matches?begIndex={begin_index}&endIndex={end_index}"
         ))
         .await
     }
@@ -373,17 +395,6 @@ impl LcuClient {
         })
     }
 
-    /// 读取当前客户端版本的海克斯名称和 ID 映射。
-    ///
-    /// AramKit 的统计接口使用的是当前版本的海克斯 ID，而仓库内的历史
-    /// 词表会随着客户端版本变化而落后。局内识别需要以 LCU 的这份清单
-    /// 作为名称到 ID 的最新映射。
-    #[allow(dead_code)]
-    pub async fn augment_assets(&self) -> Vec<GameAssetEntry> {
-        self.load_game_asset_entries("/lol-game-data/assets/v1/cherry-augments.json")
-            .await
-    }
-
     async fn load_game_asset_entries(&self, path: &str) -> Vec<GameAssetEntry> {
         let Ok(entries) = self.get_json::<Vec<serde_json::Value>>(path).await else {
             return Vec::new();
@@ -403,19 +414,20 @@ impl LcuClient {
     }
 
     pub async fn asset_data_urls(&self, paths: Vec<String>) -> AppResult<HashMap<String, String>> {
-        let mut result = HashMap::new();
+        let mut seen = HashSet::new();
+        let unique_paths: Vec<String> = paths
+            .into_iter()
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
 
-        for path in paths {
-            if result.contains_key(&path) {
-                continue;
-            }
+        let fetched = stream::iter(unique_paths.into_iter().map(|path| async move {
+            self.asset_data_url(&path).await.ok().map(|url| (path, url))
+        }))
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
 
-            if let Ok(data_url) = self.asset_data_url(&path).await {
-                result.insert(path, data_url);
-            }
-        }
-
-        Ok(result)
+        Ok(fetched.into_iter().flatten().collect())
     }
 }
 
@@ -527,7 +539,17 @@ fn read_rarity_field(value: &serde_json::Value) -> String {
 
 fn normalize_lcu_asset_path(path: &str) -> AppResult<String> {
     let path = path.trim();
-    if !path.starts_with("/lol-game-data/assets/") || path.contains("..") {
+    let Some(rel) = path.strip_prefix("/lol-game-data/assets/") else {
+        return Err(AppError::LcuUnavailable(
+            "拒绝读取非 lol-game-data 资源路径".to_string(),
+        ));
+    };
+    if rel.is_empty()
+        || path
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\\' | '?' | '#' | '%'))
+        || rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return Err(AppError::LcuUnavailable(
             "拒绝读取非 lol-game-data 资源路径".to_string(),
         ));

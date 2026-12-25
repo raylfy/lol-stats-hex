@@ -3,11 +3,14 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::error::{AppError, AppResult};
 use super::stats::cache_db_path;
@@ -16,6 +19,10 @@ const WE_APP_ID: &str = "431960";
 const MAX_SCAN_ITEMS: usize = 500;
 const MAX_PROJECT_JSON_BYTES: u64 = 512 * 1024;
 const MAX_SKIN_JSON_BYTES: usize = 512 * 1024;
+const MAX_MEDIA_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_MEDIA_HEADERS: usize = 64;
+const MAX_MEDIA_CONNECTIONS: usize = 32;
+const MAX_MEDIA_REGISTRY_ENTRIES: usize = 2048;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,39 +68,225 @@ struct MediaServerState {
     token: String,
 }
 
-static MEDIA_SERVER: OnceLock<MediaServerState> = OnceLock::new();
+static MEDIA_SERVER: OnceLock<Result<MediaServerState, String>> = OnceLock::new();
 static MEDIA_REGISTRY: LazyLock<Mutex<HashMap<String, PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static ACTIVE_MEDIA_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
-fn ensure_media_server() -> &'static MediaServerState {
-    MEDIA_SERVER.get_or_init(|| {
-        let token = format!("{:016x}", {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let pid = std::process::id() as u128;
-            ((now ^ (pid << 48)) & u64::MAX as u128) as u64
-        });
+struct MediaConnectionGuard;
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind wallpaper media server");
-        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+impl Drop for MediaConnectionGuard {
+    fn drop(&mut self) {
+        ACTIVE_MEDIA_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_media_connection() -> Option<MediaConnectionGuard> {
+    let mut current = ACTIVE_MEDIA_CONNECTIONS.load(Ordering::Acquire);
+    while current < MAX_MEDIA_CONNECTIONS {
+        match ACTIVE_MEDIA_CONNECTIONS.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return Some(MediaConnectionGuard),
+            Err(actual) => current = actual,
+        }
+    }
+    None
+}
+
+fn generate_media_token() -> String {
+    let mut bytes = [0u8; 32];
+    let filled_os = {
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::Security::Cryptography::{
+                BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            };
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    bytes.as_mut_ptr(),
+                    bytes.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            status == 0
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    };
+    if !filled_os {
+        let mut hasher = Sha256::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        hasher.update(now.to_le_bytes());
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update((&bytes as *const _ as usize).to_le_bytes());
+        let digest = hasher.finalize();
+        bytes.copy_from_slice(&digest[..32]);
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn is_allowed_media_host(host: Option<&str>, port: u16) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == format!("127.0.0.1:{port}") || lower == format!("localhost:{port}")
+}
+
+fn allowed_media_origin(origin: Option<&str>) -> Result<Option<String>, ()> {
+    let Some(origin) = origin.map(str::trim).filter(|o| !o.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = origin.trim_end_matches('/');
+    let allowed = matches!(
+        normalized.to_ascii_lowercase().as_str(),
+        "http://tauri.localhost"
+            | "https://tauri.localhost"
+            | "tauri://localhost"
+            | "http://127.0.0.1:14200"
+            | "http://localhost:14200"
+    );
+    if allowed {
+        Ok(Some(normalized.to_string()))
+    } else {
+        Err(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRangeOutcome {
+    Full,
+    Partial { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+fn parse_byte_range(range_header: Option<&str>, total_len: u64) -> ByteRangeOutcome {
+    let Some(header) = range_header.map(str::trim).filter(|h| !h.is_empty()) else {
+        return ByteRangeOutcome::Full;
+    };
+    let Some(spec) = header
+        .strip_prefix("bytes=")
+        .or_else(|| header.strip_prefix("BYTES="))
+    else {
+        return ByteRangeOutcome::Full;
+    };
+    if total_len == 0 {
+        return ByteRangeOutcome::Unsatisfiable;
+    }
+    let first_range = spec.split(',').next().unwrap_or("").trim();
+    let Some((start_str, end_str)) = first_range.split_once('-') else {
+        return ByteRangeOutcome::Unsatisfiable;
+    };
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        // 后缀范围：bytes=-N -> 最后 N 个字节
+        let Ok(suffix) = end_str.parse::<u64>() else {
+            return ByteRangeOutcome::Unsatisfiable;
+        };
+        if suffix == 0 {
+            return ByteRangeOutcome::Unsatisfiable;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return ByteRangeOutcome::Partial {
+            start,
+            end: total_len - 1,
+        };
+    }
+
+    let Ok(start) = start_str.parse::<u64>() else {
+        return ByteRangeOutcome::Unsatisfiable;
+    };
+    if start >= total_len {
+        return ByteRangeOutcome::Unsatisfiable;
+    }
+
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let Ok(parsed_end) = end_str.parse::<u64>() else {
+            return ByteRangeOutcome::Unsatisfiable;
+        };
+        if parsed_end < start {
+            return ByteRangeOutcome::Unsatisfiable;
+        }
+        parsed_end.min(total_len - 1)
+    };
+
+    ByteRangeOutcome::Partial { start, end }
+}
+
+fn ensure_media_server() -> AppResult<&'static MediaServerState> {
+    let state = MEDIA_SERVER.get_or_init(|| {
+        let token = generate_media_token();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|error| format!("启动本地壁纸媒体服务失败：{error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("获取本地壁纸媒体端口失败：{error}"))?
+            .port();
         let token_clone = token.clone();
 
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let expected = token_clone.clone();
-                thread::spawn(move || {
-                    let _ = handle_media_connection(stream, &expected);
-                });
-            }
-        });
+        thread::Builder::new()
+            .name("lol-stats-wallpaper-media".to_string())
+            .spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let Some(guard) = try_acquire_media_connection() else {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    };
+                    let expected = token_clone.clone();
+                    let spawn_res = thread::Builder::new()
+                        .name("lol-stats-wallpaper-conn".to_string())
+                        .spawn(move || {
+                            let _guard = guard;
+                            let _ = handle_media_connection(stream, port, &expected);
+                        });
+                    if spawn_res.is_err() {
+                        tracing::warn!("无法创建壁纸媒体连接线程");
+                    }
+                }
+            })
+            .map_err(|error| format!("启动本地壁纸媒体线程失败：{error}"))?;
 
-        MediaServerState {
+        Ok(MediaServerState {
             base_url: format!("http://127.0.0.1:{port}"),
             token,
-        }
-    })
+        })
+    });
+
+    state
+        .as_ref()
+        .map_err(|error| AppError::LcuUnavailable(error.clone()))
 }
 
 fn register_media_path(path: &Path) -> Option<String> {
@@ -103,9 +296,16 @@ fn register_media_path(path: &Path) -> Option<String> {
     }
     let key = format!("{:x}", md5::compute(canonical.to_string_lossy().as_bytes()));
     if let Ok(mut reg) = MEDIA_REGISTRY.lock() {
+        if reg.len() >= MAX_MEDIA_REGISTRY_ENTRIES && !reg.contains_key(&key) {
+            let remove_count = reg.len() / 2;
+            let keys_to_remove: Vec<String> = reg.keys().take(remove_count).cloned().collect();
+            for stale_key in keys_to_remove {
+                reg.remove(&stale_key);
+            }
+        }
         reg.insert(key.clone(), canonical);
     }
-    let srv = ensure_media_server();
+    let srv = ensure_media_server().ok()?;
     Some(format!("{}/file/{}?t={}", srv.base_url, key, srv.token))
 }
 
@@ -135,11 +335,35 @@ fn is_image_ext(ext: &str) -> bool {
     matches!(ext, "jpg" | "jpeg" | "png" | "webp" | "gif")
 }
 
-fn handle_media_connection(mut stream: TcpStream, expected_token: &str) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+fn read_bounded_line(reader: &mut BufReader<TcpStream>, out: &mut String) -> std::io::Result<usize> {
+    out.clear();
+    let bytes = reader
+        .by_ref()
+        .take((MAX_MEDIA_HEADER_LINE_BYTES + 1) as u64)
+        .read_line(out)?;
+    if bytes > MAX_MEDIA_HEADER_LINE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "header line too long",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn handle_media_connection(
+    mut stream: TcpStream,
+    port: u16,
+    expected_token: &str,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    let Ok(bytes_read) = read_bounded_line(&mut reader, &mut request_line) else {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return Ok(());
+    };
+    if bytes_read == 0 {
         return Ok(());
     }
 
@@ -147,34 +371,62 @@ fn handle_media_connection(mut stream: TcpStream, expected_token: &str) -> std::
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if method != "GET" && method != "HEAD" {
-        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n");
+        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Ok(());
     }
 
     let mut range_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut header_count = 0usize;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let Ok(n) = read_bounded_line(&mut reader, &mut line) else {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
+        };
+        if n == 0 {
             break;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_MEDIA_HEADERS {
+            let _ = stream.write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return Ok(());
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
+            let k = k.trim();
             if k.eq_ignore_ascii_case("range") {
                 range_header = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("host") {
+                host_header = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v.trim().to_string());
             }
         }
     }
 
+    if !is_allowed_media_host(host_header.as_deref(), port) {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return Ok(());
+    }
+    let Ok(cors_origin) = allowed_media_origin(origin_header.as_deref()) else {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return Ok(());
+    };
+
     let (path_part, query_part) = target.split_once('?').unwrap_or((target, ""));
-    let token_ok = query_part
-        .split('&')
-        .any(|kv| kv == format!("t={expected_token}"));
+    let token_ok = query_part.split('&').any(|kv| {
+        kv.strip_prefix("t=")
+            .map(|provided| constant_time_eq(provided.as_bytes(), expected_token.as_bytes()))
+            .unwrap_or(false)
+    });
     let key = path_part.strip_prefix("/file/").unwrap_or("");
     if !token_ok || key.is_empty() {
-        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Ok(());
     }
 
@@ -183,49 +435,43 @@ fn handle_media_connection(mut stream: TcpStream, expected_token: &str) -> std::
         .ok()
         .and_then(|reg| reg.get(key).cloned());
     let Some(file_path) = file_path else {
-        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return Ok(());
     };
 
     let mut file = match File::open(&file_path) {
         Ok(f) => f,
         Err(_) => {
-            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return Ok(());
         }
     };
     let total_len = file.metadata()?.len();
     let mime = mime_for_path(&file_path);
 
-    let (status_line, start, end) = if let Some(ref rh) = range_header {
-        if let Some(spec) = rh.strip_prefix("bytes=") {
-            let first_range = spec.split(',').next().unwrap_or("").trim();
-            let (s_str, e_str) = first_range.split_once('-').unwrap_or(("", ""));
-            let start = s_str.parse::<u64>().unwrap_or(0);
-            let end = if e_str.is_empty() {
-                total_len.saturating_sub(1)
-            } else {
-                e_str
-                    .parse::<u64>()
-                    .unwrap_or(total_len.saturating_sub(1))
-                    .min(total_len.saturating_sub(1))
-            };
-            if start <= end && start < total_len {
-                ("HTTP/1.1 206 Partial Content", start, end)
-            } else {
-                ("HTTP/1.1 200 OK", 0, total_len.saturating_sub(1))
-            }
-        } else {
-            ("HTTP/1.1 200 OK", 0, total_len.saturating_sub(1))
+    let (status_line, start, end) = match parse_byte_range(range_header.as_deref(), total_len) {
+        ByteRangeOutcome::Full => ("HTTP/1.1 200 OK", 0, total_len.saturating_sub(1)),
+        ByteRangeOutcome::Partial { start, end } => ("HTTP/1.1 206 Partial Content", start, end),
+        ByteRangeOutcome::Unsatisfiable => {
+            let resp = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_len}\r\nContent-Length: 0\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes())?;
+            return Ok(());
         }
-    } else {
-        ("HTTP/1.1 200 OK", 0, total_len.saturating_sub(1))
     };
 
-    let content_len = if total_len == 0 { 0 } else { end - start + 1 };
+    let content_len = if total_len == 0 {
+        0
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
     let mut headers = format!(
-        "{status_line}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: private, max-age=3600\r\nConnection: close\r\n"
+        "{status_line}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nContent-Length: {content_len}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: private, max-age=3600\r\nConnection: close\r\n"
     );
+    if let Some(origin) = cors_origin {
+        headers.push_str(&format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"));
+    }
     if status_line.contains("206") {
         headers.push_str(&format!("Content-Range: bytes {start}-{end}/{total_len}\r\n"));
     }
@@ -253,24 +499,57 @@ fn handle_media_connection(mut stream: TcpStream, expected_token: &str) -> std::
 
 #[cfg(target_os = "windows")]
 fn query_steam_registry_path() -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("reg.exe")
-        .args(["query", r"HKCU\Software\Valve\Steam", "/v", "SteamPath"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if let Some(pos) = trimmed.find("REG_SZ") {
-            let val = trimmed[pos + "REG_SZ".len()..].trim();
-            if !val.is_empty() {
-                return Some(val.replace('/', "\\"));
-            }
-        }
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
     }
-    None
+
+    let subkey = wide_nul(r"Software\Valve\Steam");
+    let value_name = wide_nul("SteamPath");
+    let mut size_bytes = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut size_bytes,
+        )
+    };
+    if status != 0 || !(2..=65_536).contains(&size_bytes) {
+        return None;
+    }
+
+    let mut buffer = vec![0u16; (size_bytes as usize).div_ceil(2)];
+    let mut out_bytes = (buffer.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut out_bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+
+    let units = (out_bytes as usize / 2).min(buffer.len());
+    let slice = &buffer[..units];
+    let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let val = OsString::from_wide(&slice[..len])
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    (!val.is_empty()).then(|| val.replace('/', "\\"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -282,50 +561,79 @@ fn parse_vdf_library_paths(vdf_text: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut matched = Vec::new();
     let mut all = Vec::new();
     let mut current_path: Option<String> = None;
+    let mut current_path_depth: usize = 0;
     let mut current_has_we = false;
+    let mut brace_depth: usize = 0;
+
+    let flush_current = |current_path: &mut Option<String>,
+                         current_has_we: &mut bool,
+                         matched: &mut Vec<PathBuf>,
+                         all: &mut Vec<PathBuf>| {
+        if let Some(p) = current_path.take() {
+            let pb = PathBuf::from(p.replace("\\\\", "\\").replace('/', "\\"));
+            if *current_has_we {
+                matched.push(pb.clone());
+            }
+            all.push(pb);
+        }
+        *current_has_we = false;
+    };
 
     for line in vdf_text.lines() {
         let trimmed = line.trim();
-        if trimmed == "}" {
-            if let Some(p) = current_path.take() {
-                let pb = PathBuf::from(p.replace("\\\\", "\\").replace('/', "\\"));
-                if current_has_we {
-                    matched.push(pb.clone());
-                }
-                all.push(pb);
+        let mut tokens = Vec::new();
+        let mut in_quotes = false;
+        let mut token_start = 0usize;
+        let mut escaped = false;
+        let mut open_braces = 0usize;
+        let mut close_braces = 0usize;
+
+        for (idx, ch) in trimmed.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
             }
-            current_has_we = false;
-            continue;
+            if ch == '\\' && in_quotes {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                if in_quotes {
+                    tokens.push(&trimmed[token_start..idx]);
+                    in_quotes = false;
+                } else {
+                    in_quotes = true;
+                    token_start = idx + 1;
+                }
+            } else if !in_quotes {
+                if ch == '{' {
+                    open_braces += 1;
+                } else if ch == '}' {
+                    close_braces += 1;
+                }
+            }
         }
 
-        let tokens: Vec<&str> = trimmed
-            .split('"')
-            .enumerate()
-            .filter_map(|(i, s)| if i % 2 == 1 { Some(s) } else { None })
-            .collect();
         if tokens.len() >= 2 {
             if tokens[0].eq_ignore_ascii_case("path") {
-                if let Some(prev) = current_path.take() {
-                    let pb = PathBuf::from(prev.replace("\\\\", "\\").replace('/', "\\"));
-                    if current_has_we {
-                        matched.push(pb.clone());
-                    }
-                    all.push(pb);
-                    current_has_we = false;
-                }
+                flush_current(&mut current_path, &mut current_has_we, &mut matched, &mut all);
                 current_path = Some(tokens[1].to_string());
-            } else if tokens[0] == WE_APP_ID {
+                current_path_depth = brace_depth;
+            } else if tokens[0] == WE_APP_ID && current_path.is_some() {
                 current_has_we = true;
             }
         }
-    }
-    if let Some(p) = current_path {
-        let pb = PathBuf::from(p.replace("\\\\", "\\").replace('/', "\\"));
-        if current_has_we {
-            matched.push(pb.clone());
+
+        brace_depth = brace_depth.saturating_add(open_braces);
+        if close_braces > 0 {
+            brace_depth = brace_depth.saturating_sub(close_braces);
+            if current_path.is_some() && brace_depth < current_path_depth {
+                flush_current(&mut current_path, &mut current_has_we, &mut matched, &mut all);
+            }
         }
-        all.push(pb);
     }
+
+    flush_current(&mut current_path, &mut current_has_we, &mut matched, &mut all);
     (matched, all)
 }
 
@@ -426,7 +734,9 @@ fn find_preview_file(item_dir: &Path, project: &Value) -> Option<PathBuf> {
 }
 
 pub fn scan_steam_wallpapers(custom_dir: Option<&str>) -> SteamWallpaperScanResult {
-    let srv = ensure_media_server();
+    let media_base_url = ensure_media_server()
+        .map(|srv| srv.base_url.clone())
+        .unwrap_or_default();
     let workshop_roots = discover_steam_workshop_roots(custom_dir);
     let mut items = Vec::<SteamWallpaperItem>::new();
     let mut seen_ids = HashSet::<String>::new();
@@ -545,8 +855,12 @@ pub fn scan_steam_wallpapers(custom_dir: Option<&str>) -> SteamWallpaperScanResu
             .map(|p| p.to_string_lossy().to_string())
             .collect(),
         items,
-        media_base_url: srv.base_url.clone(),
+        media_base_url,
     }
+}
+
+fn is_unc_or_device_path(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
 }
 
 pub fn register_wallpaper_file(file_path: &str) -> AppResult<RegisteredWallpaperMedia> {
@@ -554,10 +868,16 @@ pub fn register_wallpaper_file(file_path: &str) -> AppResult<RegisteredWallpaper
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput("请输入有效的壁纸文件路径".to_string()));
     }
+    if is_unc_or_device_path(trimmed) {
+        return Err(AppError::InvalidInput(
+            "不支持网络共享路径（UNC）或设备路径作为本地壁纸".to_string(),
+        ));
+    }
     let path = PathBuf::from(trimmed);
     if !path.is_file() {
         return Err(AppError::InvalidInput("未找到该壁纸文件".to_string()));
     }
+    let _ = ensure_media_server()?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -599,6 +919,49 @@ pub fn skins_dir_path() -> AppResult<PathBuf> {
     Ok(dir)
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn clean_skin_id_strict(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || is_windows_reserved_device_name(trimmed)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn sanitize_skin_id(raw: &str) -> String {
     let cleaned: String = raw
         .trim()
@@ -608,6 +971,8 @@ fn sanitize_skin_id(raw: &str) -> String {
         .collect();
     if cleaned.is_empty() {
         format!("custom-skin-{}", chrono::Local::now().timestamp())
+    } else if is_windows_reserved_device_name(&cleaned) {
+        format!("skin-{cleaned}")
     } else {
         cleaned
     }
@@ -681,7 +1046,11 @@ pub fn save_custom_skin(raw_json: &str) -> AppResult<CustomSkinFileEntry> {
         .map_err(|err| AppError::InvalidInput(format!("序列化皮肤包失败：{err}")))?;
     let dir = skins_dir_path()?;
     let file_path = dir.join(format!("{id}.json"));
-    fs::write(&file_path, formatted.as_bytes())?;
+    let temp_path = dir.join(format!("{id}.tmp.json"));
+    if let Err(err) = fs::write(&temp_path, formatted.as_bytes()).and_then(|()| fs::rename(&temp_path, &file_path)) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err.into());
+    }
 
     Ok(CustomSkinFileEntry {
         id,
@@ -691,7 +1060,9 @@ pub fn save_custom_skin(raw_json: &str) -> AppResult<CustomSkinFileEntry> {
 }
 
 pub fn delete_custom_skin(id: &str) -> AppResult<bool> {
-    let clean_id = sanitize_skin_id(id);
+    let Some(clean_id) = clean_skin_id_strict(id) else {
+        return Err(AppError::InvalidInput("皮肤 ID 无效".to_string()));
+    };
     let dir = skins_dir_path()?;
     let target = dir.join(format!("{clean_id}.json"));
     if target.is_file() {
@@ -699,4 +1070,119 @@ pub fn delete_custom_skin(id: &str) -> AppResult<bool> {
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_range_handles_standard_suffix_open_and_invalid_ranges() {
+        assert_eq!(parse_byte_range(None, 1000), ByteRangeOutcome::Full);
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-99"), 1000),
+            ByteRangeOutcome::Partial { start: 0, end: 99 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=900-2000"), 1000),
+            ByteRangeOutcome::Partial { start: 900, end: 999 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=250-"), 1000),
+            ByteRangeOutcome::Partial { start: 250, end: 999 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=-200"), 1000),
+            ByteRangeOutcome::Partial { start: 800, end: 999 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=-5000"), 1000),
+            ByteRangeOutcome::Partial { start: 0, end: 999 }
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=-0"), 1000),
+            ByteRangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=1000-1001"), 1000),
+            ByteRangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=500-400"), 1000),
+            ByteRangeOutcome::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range(Some("bytes=0-0"), 0),
+            ByteRangeOutcome::Unsatisfiable
+        );
+    }
+
+    #[test]
+    fn media_host_and_origin_validation_blocks_untrusted_callers() {
+        assert!(is_allowed_media_host(Some("127.0.0.1:43210"), 43210));
+        assert!(is_allowed_media_host(Some("LOCALHOST:43210"), 43210));
+        assert!(!is_allowed_media_host(Some("127.0.0.1:9999"), 43210));
+        assert!(!is_allowed_media_host(Some("evil.example:43210"), 43210));
+        assert!(!is_allowed_media_host(None, 43210));
+
+        assert_eq!(allowed_media_origin(None), Ok(None));
+        assert_eq!(
+            allowed_media_origin(Some("http://tauri.localhost/")),
+            Ok(Some("http://tauri.localhost".to_string()))
+        );
+        assert_eq!(
+            allowed_media_origin(Some("http://127.0.0.1:14200")),
+            Ok(Some("http://127.0.0.1:14200".to_string()))
+        );
+        assert!(allowed_media_origin(Some("https://evil.example")).is_err());
+    }
+
+    #[test]
+    fn parse_vdf_library_paths_handles_nested_apps_block() {
+        let sample = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path"      "C:\\Program Files (x86)\\Steam"
+        "apps"
+        {
+            "730"       "12345"
+        }
+    }
+    "1"
+    {
+        "path"      "D:\\SteamLibrary"
+        "apps"
+        {
+            "431960"    "98765"
+        }
+    }
+}
+"#;
+        let (matched, all) = parse_vdf_library_paths(sample);
+        assert_eq!(matched, vec![PathBuf::from(r"D:\SteamLibrary")]);
+        assert_eq!(
+            all,
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                PathBuf::from(r"D:\SteamLibrary"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unc_and_reserved_skin_id_guards_work() {
+        assert!(is_unc_or_device_path(r"\\server\share\bg.mp4"));
+        assert!(is_unc_or_device_path(r"\\?\C:\bg.mp4"));
+        assert!(is_unc_or_device_path("//server/share/bg.mp4"));
+        assert!(!is_unc_or_device_path(r"C:\Users\demo\bg.mp4"));
+
+        assert_eq!(clean_skin_id_strict("my-skin_1"), Some("my-skin_1".to_string()));
+        assert_eq!(clean_skin_id_strict("../escape"), None);
+        assert_eq!(clean_skin_id_strict("CON"), None);
+        assert_eq!(clean_skin_id_strict("nul"), None);
+        assert_eq!(clean_skin_id_strict("COM1"), None);
+        assert_eq!(clean_skin_id_strict("   "), None);
+    }
 }

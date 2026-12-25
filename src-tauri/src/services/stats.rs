@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,11 @@ const CURRENT_RECENT_PROBE_COUNT: usize = 3;
 const CURRENT_RECENT_FETCH_COUNT: usize = 20;
 const MAX_DEPTH: usize = 100_000;
 const MIN_VALID_GAME_DURATION_SECONDS: i64 = 8 * 60;
+const MIN_VALID_HEX_ARAM_DURATION_SECONDS: i64 = 3 * 60;
 const STATS_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+const STATS_CACHE_MAX_ENTRIES: usize = 24;
+const EXTERNAL_ELO_CACHE_MAX_ENTRIES: usize = 512;
+const CACHE_CAPACITY_CHECK_INTERVAL: u64 = 64;
 const DATABASE_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 /// 详细战绩中“点击玩家”的短期缓存。它与主动查询的长期缓存隔离，避免随手查看的
 /// 玩家长期占用数据库；命中后仍会从第一页做增量探测。
@@ -74,6 +79,60 @@ static STATS_CACHE: LazyLock<Mutex<HashMap<StatsCacheKey, StatsCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static EXTERNAL_ELO_CACHE: LazyLock<Mutex<HashMap<String, ExternalEloCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static INITIALIZED_CACHE_DBS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+static CACHE_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+static EXTERNAL_ELO_HTTP_CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(EXTERNAL_ELO_USER_AGENT),
+    );
+    headers.insert(
+        reqwest::header::REFERER,
+        reqwest::header::HeaderValue::from_static(EXTERNAL_ELO_REFERER),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json, text/plain, */*"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        reqwest::header::HeaderValue::from_static("zh-CN,zh;q=0.9"),
+    );
+    headers.insert(
+        reqwest::header::CACHE_CONTROL,
+        reqwest::header::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        reqwest::header::PRAGMA,
+        reqwest::header::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static("x-requested-with"),
+        reqwest::header::HeaderValue::from_static("XMLHttpRequest"),
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static("sec-fetch-site"),
+        reqwest::header::HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static("sec-fetch-mode"),
+        reqwest::header::HeaderValue::from_static("cors"),
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static("sec-fetch-dest"),
+        reqwest::header::HeaderValue::from_static("empty"),
+    );
+
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .default_headers(headers)
+        .connect_timeout(PLAYER_ELO_OWNER_HTTP_TIMEOUT)
+        .timeout(PLAYER_ELO_OWNER_HTTP_TIMEOUT)
+        .build()
+        .map_err(|error| error.to_string())
+});
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct StatsCacheKey {
@@ -112,9 +171,9 @@ struct ChampionAccumulator {
     champion_id: u32,
     games: usize,
     wins: usize,
-    kills: u32,
-    deaths: u32,
-    assists: u32,
+    kills: u64,
+    deaths: u64,
+    assists: u64,
     damage_to_champions: u64,
     cs: u64,
     gold_earned: u64,
@@ -131,15 +190,15 @@ struct ChampionAccumulator {
 
 #[derive(Default)]
 struct TeamTotals {
-    damage_to_champions: u32,
-    gold_earned: u32,
-    damage_self_mitigated: u32,
-    total_damage_taken: u32,
-    total_heal: u32,
-    enemy_champion_immobilizations: u32,
-    immobilize_and_kill_with_ally: u32,
-    kills: u32,
-    deaths: u32,
+    damage_to_champions: u64,
+    gold_earned: u64,
+    damage_self_mitigated: u64,
+    total_damage_taken: u64,
+    total_heal: u64,
+    enemy_champion_immobilizations: u64,
+    immobilize_and_kill_with_ally: u64,
+    kills: u64,
+    deaths: u64,
 }
 
 #[derive(Default)]
@@ -352,7 +411,7 @@ async fn load_current_recent_games(
     key: &StatsCacheKey,
     depth: usize,
 ) -> AppResult<Vec<Game>> {
-    let fetch_count = depth.min(CURRENT_RECENT_FETCH_COUNT).max(1);
+    let fetch_count = depth.clamp(1, CURRENT_RECENT_FETCH_COUNT);
     let games = if let Some(auth) = auth {
         let sgp = SgpClient::new(lcu, auth, sgp_server_id).await?;
         sgp.match_history(&key.puuid, 0, fetch_count).await?
@@ -910,7 +969,7 @@ async fn estimate_player_elo_uncached(
             game_samples.push(PlayerEloGameSample {
                 game_id: game.game_id,
                 game_creation: game.game_creation,
-                max_elo: max_elo,
+                max_elo,
                 solo_players,
             });
         }
@@ -959,6 +1018,7 @@ async fn estimate_player_elo_uncached(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn load_player_stats_with_progress<F>(
     lcu: &LcuClient,
     auth: Option<&ClientAuth>,
@@ -1151,11 +1211,41 @@ pub(crate) fn clear_in_memory_stats_cache() {
     }
 }
 
+pub(crate) fn invalidate_db_stats_cache(sgp_server_id: Option<&str>, puuid: Option<&str>) {
+    let Some(conn) = open_cache_db() else {
+        return;
+    };
+    let normalized_puuid = puuid.map(normalize_puuid).filter(|value| !value.is_empty());
+    let normalized_server = sgp_server_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_uppercase());
+
+    match (normalized_server.as_deref(), normalized_puuid.as_deref()) {
+        (Some(server), Some(puuid)) => {
+            let _ = conn.execute(
+                "DELETE FROM stats_cache WHERE sgp_server_id = ?1 AND puuid = ?2",
+                params![server, puuid],
+            );
+        }
+        (None, Some(puuid)) => {
+            let _ = conn.execute("DELETE FROM stats_cache WHERE puuid = ?1", params![puuid]);
+        }
+        (Some(server), None) => {
+            let _ = conn.execute(
+                "DELETE FROM stats_cache WHERE sgp_server_id = ?1",
+                params![server],
+            );
+        }
+        (None, None) => {
+            let _ = conn.execute("DELETE FROM stats_cache", []);
+        }
+    }
+}
+
 fn get_cached_stats(key: &StatsCacheKey) -> Option<PlayerStatsResponse> {
     let mut cache = STATS_CACHE.lock().ok()?;
-    let Some(entry) = cache.get(key) else {
-        return None;
-    };
+    let entry = cache.get(key)?;
 
     if entry.stored_at.elapsed() <= STATS_CACHE_TTL {
         return Some(entry.response.clone());
@@ -1167,6 +1257,17 @@ fn get_cached_stats(key: &StatsCacheKey) -> Option<PlayerStatsResponse> {
 
 fn store_cached_stats(key: StatsCacheKey, response: &PlayerStatsResponse) {
     if let Ok(mut cache) = STATS_CACHE.lock() {
+        cache.retain(|_, entry| entry.stored_at.elapsed() <= STATS_CACHE_TTL);
+        while cache.len() >= STATS_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(entry_key, _)| entry_key.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
         cache.insert(
             key,
             StatsCacheEntry {
@@ -1183,6 +1284,7 @@ fn store_cached_stats(key: StatsCacheKey, response: &PlayerStatsResponse) {
 /// 后续做增量更新时，可以在同一个数据库里继续拆 `matches` / `participants` 明细表。
 fn read_db_cached_stats(key: &StatsCacheKey, allow_stale: bool) -> Option<PlayerStatsResponse> {
     let conn = open_cache_db()?;
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let (stored_at_ms, response_json): (i64, String) = conn
         .query_row(
             r#"
@@ -1195,7 +1297,7 @@ fn read_db_cached_stats(key: &StatsCacheKey, allow_stale: bool) -> Option<Player
             "#,
             params![
                 &key.sgp_server_id,
-                &key.puuid,
+                &normalized_puuid,
                 key.depth as i64,
                 CACHE_SCHEMA_VERSION
             ],
@@ -1231,6 +1333,7 @@ fn write_db_cached_stats(key: &StatsCacheKey, response: &PlayerStatsResponse) {
     let Ok(response_json) = serde_json::to_string(response) else {
         return;
     };
+    let normalized_puuid = normalize_puuid(&key.puuid);
 
     let _ = conn.execute(
         r#"
@@ -1250,7 +1353,7 @@ fn write_db_cached_stats(key: &StatsCacheKey, response: &PlayerStatsResponse) {
         "#,
         params![
             &key.sgp_server_id,
-            &key.puuid,
+            &normalized_puuid,
             key.depth as i64,
             CACHE_SCHEMA_VERSION,
             unix_time_ms(),
@@ -1443,15 +1546,44 @@ pub(crate) fn open_cache_db() -> Option<Connection> {
     let parent = path.parent()?;
     fs::create_dir_all(parent).ok()?;
 
-    let conn = Connection::open(path).ok()?;
+    let existed = path.exists();
+    let conn = Connection::open(&path).ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+
+    let already_initialized = existed
+        && INITIALIZED_CACHE_DBS
+            .lock()
+            .map(|set| set.contains(&path))
+            .unwrap_or(false);
+
+    if already_initialized {
+        if let Err(error) = set_cache_page_limit(&conn, DATABASE_MAX_BYTES) {
+            tracing::warn!(%error, "配置缓存数据库连接参数失败");
+            return None;
+        }
+        let opens = CACHE_OPEN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if opens.is_multiple_of(CACHE_CAPACITY_CHECK_INTERVAL) {
+            if let Err(error) = enforce_cache_capacity(&conn, DATABASE_MAX_BYTES) {
+                tracing::warn!(%error, "定期检查战绩缓存容量失败");
+            }
+        }
+        return Some(conn);
+    }
+
     if let Err(error) = initialize_cache_schema(&conn) {
         tracing::warn!(%error, "初始化或维护战绩缓存数据库失败");
         return None;
+    }
+    if let Ok(mut set) = INITIALIZED_CACHE_DBS.lock() {
+        set.insert(path);
     }
     Some(conn)
 }
 
 fn initialize_cache_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
     set_cache_page_limit(conn, DATABASE_MAX_BYTES)?;
     conn.execute_batch(
         r#"
@@ -1619,7 +1751,90 @@ fn initialize_cache_schema(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
 
+    migrate_puuids_to_lowercase(conn)?;
     enforce_cache_capacity(conn, DATABASE_MAX_BYTES)
+}
+
+fn migrate_puuids_to_lowercase(conn: &Connection) -> rusqlite::Result<()> {
+    let migrated = conn
+        .query_row(
+            "SELECT value FROM cache_meta WHERE key = 'puuid_lowercase_migrated'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if migrated == Some(1) {
+        return Ok(());
+    }
+
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        r#"
+        INSERT INTO local_profiles (
+            sgp_server_id, puuid, game_name, tag_line, display_name,
+            profile_icon_id, summoner_level, is_self, last_seen_ms, summoner_json
+        )
+        SELECT
+            sgp_server_id, lower(trim(puuid)), game_name, tag_line, display_name,
+            profile_icon_id, summoner_level, is_self, last_seen_ms, summoner_json
+        FROM local_profiles
+        WHERE puuid <> lower(trim(puuid))
+        ON CONFLICT(sgp_server_id, puuid) DO UPDATE SET
+            game_name = CASE WHEN excluded.game_name <> '' THEN excluded.game_name ELSE local_profiles.game_name END,
+            tag_line = CASE WHEN excluded.tag_line <> '' THEN excluded.tag_line ELSE local_profiles.tag_line END,
+            display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE local_profiles.display_name END,
+            profile_icon_id = CASE WHEN excluded.profile_icon_id > 0 THEN excluded.profile_icon_id ELSE local_profiles.profile_icon_id END,
+            summoner_level = CASE WHEN excluded.summoner_level > 0 THEN excluded.summoner_level ELSE local_profiles.summoner_level END,
+            is_self = MAX(local_profiles.is_self, excluded.is_self),
+            last_seen_ms = MAX(local_profiles.last_seen_ms, excluded.last_seen_ms);
+        DELETE FROM local_profiles WHERE puuid <> lower(trim(puuid));
+
+        INSERT OR IGNORE INTO player_match_index (
+            sgp_server_id, puuid, game_id, game_creation, queue_id, stored_at_ms
+        )
+        SELECT sgp_server_id, lower(trim(puuid)), game_id, game_creation, queue_id, stored_at_ms
+        FROM player_match_index
+        WHERE puuid <> lower(trim(puuid));
+        DELETE FROM player_match_index WHERE puuid <> lower(trim(puuid));
+
+        INSERT OR IGNORE INTO stats_cache (
+            sgp_server_id, puuid, depth, schema_version, stored_at_ms, response_json
+        )
+        SELECT sgp_server_id, lower(trim(puuid)), depth, schema_version, stored_at_ms, response_json
+        FROM stats_cache
+        WHERE puuid <> lower(trim(puuid));
+        DELETE FROM stats_cache WHERE puuid <> lower(trim(puuid));
+
+        INSERT OR IGNORE INTO quick_player_cache (
+            sgp_server_id, puuid, last_access_ms, expires_at_ms
+        )
+        SELECT sgp_server_id, lower(trim(puuid)), last_access_ms, expires_at_ms
+        FROM quick_player_cache
+        WHERE puuid <> lower(trim(puuid));
+        DELETE FROM quick_player_cache WHERE puuid <> lower(trim(puuid));
+
+        INSERT OR IGNORE INTO quick_match_cache (
+            sgp_server_id, puuid, game_id, game_creation, stored_at_ms, expires_at_ms, game_json
+        )
+        SELECT sgp_server_id, lower(trim(puuid)), game_id, game_creation, stored_at_ms, expires_at_ms, game_json
+        FROM quick_match_cache
+        WHERE puuid <> lower(trim(puuid));
+        DELETE FROM quick_match_cache WHERE puuid <> lower(trim(puuid));
+
+        INSERT OR IGNORE INTO player_elo_cache (
+            sgp_server_id, puuid, stored_at_ms, response_json
+        )
+        SELECT sgp_server_id, lower(trim(puuid)), stored_at_ms, response_json
+        FROM player_elo_cache
+        WHERE puuid <> lower(trim(puuid));
+        DELETE FROM player_elo_cache WHERE puuid <> lower(trim(puuid));
+
+        INSERT INTO cache_meta (key, value)
+        VALUES ('puuid_lowercase_migrated', 1)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value;
+        "#,
+    )?;
+    tx.commit()
 }
 
 fn set_cache_page_limit(conn: &Connection, max_bytes: u64) -> rusqlite::Result<u64> {
@@ -1774,6 +1989,7 @@ fn read_quick_cached_games(key: &StatsCacheKey, depth: usize) -> Option<Vec<Game
     let now_ms = unix_time_ms();
     cleanup_quick_cache(&conn, now_ms);
 
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let limit = depth.min(QUICK_PLAYER_CACHE_GAME_LIMIT) as i64;
     let mut stmt = conn
         .prepare(
@@ -1790,7 +2006,7 @@ fn read_quick_cached_games(key: &StatsCacheKey, depth: usize) -> Option<Vec<Game
         .ok()?;
     let rows = stmt
         .query_map(
-            params![&key.sgp_server_id, &key.puuid, now_ms, limit],
+            params![&key.sgp_server_id, &normalized_puuid, now_ms, limit],
             |row| row.get::<_, String>(0),
         )
         .ok()?;
@@ -1807,13 +2023,13 @@ fn read_quick_cached_games(key: &StatsCacheKey, depth: usize) -> Option<Vec<Game
 }
 
 fn store_quick_cached_games(key: &StatsCacheKey, games: &[Game]) {
-    let Some(conn) = open_cache_db() else {
+    let Some(mut conn) = open_cache_db() else {
         return;
     };
 
     let now_ms = unix_time_ms();
-    cleanup_quick_cache(&conn, now_ms);
     let expires_at_ms = quick_cache_expiry_ms(now_ms);
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let mut newest_games = games
         .iter()
         .filter(|game| game.game_id != 0)
@@ -1826,63 +2042,77 @@ fn store_quick_cached_games(key: &StatsCacheKey, games: &[Game]) {
     });
     newest_games.truncate(QUICK_PLAYER_CACHE_GAME_LIMIT);
 
-    let _ = conn.execute(
-        r#"
-        DELETE FROM quick_match_cache
-        WHERE sgp_server_id = ?1 AND puuid = ?2
-        "#,
-        params![&key.sgp_server_id, &key.puuid],
-    );
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return;
+    };
+    cleanup_quick_cache(&tx, now_ms);
 
-    for game in newest_games {
-        let Ok(game_json) = serde_json::to_string(game) else {
-            continue;
-        };
-        let _ = conn.execute(
+    if tx
+        .execute(
             r#"
-            INSERT INTO quick_match_cache (
-                sgp_server_id,
-                puuid,
-                game_id,
-                game_creation,
-                stored_at_ms,
-                expires_at_ms,
-                game_json
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            DELETE FROM quick_match_cache
+            WHERE sgp_server_id = ?1 AND puuid = ?2
             "#,
-            params![
+            params![&key.sgp_server_id, &normalized_puuid],
+        )
+        .is_err()
+    {
+        return;
+    }
+
+    if let Ok(mut insert_stmt) = tx.prepare_cached(
+        r#"
+        INSERT INTO quick_match_cache (
+            sgp_server_id,
+            puuid,
+            game_id,
+            game_creation,
+            stored_at_ms,
+            expires_at_ms,
+            game_json
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "#,
+    ) {
+        for game in newest_games {
+            let Ok(game_json) = serde_json::to_string(game) else {
+                continue;
+            };
+            let _ = insert_stmt.execute(params![
                 &key.sgp_server_id,
-                &key.puuid,
+                &normalized_puuid,
                 game.game_id as i64,
                 game.game_creation,
                 now_ms,
                 expires_at_ms,
                 game_json,
-            ],
-        );
+            ]);
+        }
     }
 
-    refresh_quick_player_cache(&conn, key, now_ms);
-    cleanup_quick_cache(&conn, now_ms);
+    refresh_quick_player_cache(&tx, key, now_ms);
+    cleanup_quick_cache(&tx, now_ms);
+    let _ = tx.commit();
 }
 
 /// 只记录 LRU 访问，不延长缓存寿命。网络临时失败时，旧数据仍会在原定的
 /// 12 小时后过期，避免反复打开页面把陈旧数据永久保留。
 fn mark_quick_player_access(conn: &Connection, key: &StatsCacheKey, now_ms: i64) {
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let _ = conn.execute(
         r#"
         UPDATE quick_player_cache
         SET last_access_ms = ?3
         WHERE sgp_server_id = ?1 AND puuid = ?2
         "#,
-        params![&key.sgp_server_id, &key.puuid, now_ms],
+        params![&key.sgp_server_id, &normalized_puuid, now_ms],
     );
 }
 
 /// 成功拉取并写入新战绩后，刷新该玩家缓存的 12 小时生命周期。
 fn refresh_quick_player_cache(conn: &Connection, key: &StatsCacheKey, now_ms: i64) {
     let expires_at_ms = quick_cache_expiry_ms(now_ms);
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let _ = conn.execute(
         r#"
         INSERT INTO quick_player_cache (
@@ -1896,7 +2126,7 @@ fn refresh_quick_player_cache(conn: &Connection, key: &StatsCacheKey, now_ms: i6
             last_access_ms = excluded.last_access_ms,
             expires_at_ms = excluded.expires_at_ms
         "#,
-        params![&key.sgp_server_id, &key.puuid, now_ms, expires_at_ms],
+        params![&key.sgp_server_id, &normalized_puuid, now_ms, expires_at_ms],
     );
     let _ = conn.execute(
         r#"
@@ -1904,7 +2134,7 @@ fn refresh_quick_player_cache(conn: &Connection, key: &StatsCacheKey, now_ms: i6
         SET expires_at_ms = ?3
         WHERE sgp_server_id = ?1 AND puuid = ?2
         "#,
-        params![&key.sgp_server_id, &key.puuid, expires_at_ms],
+        params![&key.sgp_server_id, &normalized_puuid, expires_at_ms],
     );
 }
 
@@ -1971,7 +2201,7 @@ where
     let mut start = 0usize;
     let mut fetched_this_refresh = 0usize;
     let mut saw_cached_game = cached_ids.is_empty();
-    let page_size = depth.min(MAX_PAGE_SIZE).max(1);
+    let page_size = depth.clamp(1, MAX_PAGE_SIZE);
 
     loop {
         let end = start + page_size - 1;
@@ -2031,15 +2261,24 @@ where
     let mut start = 0usize;
     let mut fetched_this_refresh = 0usize;
     let mut saw_cached_game = cached_ids.is_empty();
-    let page_size = depth.min(SGP_PAGE_SIZE).max(1);
+    let page_size = depth.clamp(1, SGP_PAGE_SIZE);
+    let mut consecutive_empty_pages = 0usize;
 
     loop {
-        let page_games = sgp.match_history(&key.puuid, start, page_size).await?;
-        if page_games.is_empty() {
+        let (raw_received, page_games) = sgp.match_history_page(&key.puuid, start, page_size).await?;
+        if raw_received == 0 {
             break;
         }
+        if page_games.is_empty() {
+            consecutive_empty_pages += 1;
+            if raw_received < page_size || consecutive_empty_pages >= 2 {
+                break;
+            }
+            start += page_size;
+            continue;
+        }
+        consecutive_empty_pages = 0;
 
-        let received = page_games.len();
         if page_games
             .iter()
             .any(|game| game.game_id != 0 && cached_ids.contains(&game.game_id))
@@ -2048,7 +2287,7 @@ where
         }
         games.extend(unique_games(page_games, &mut seen_game_ids));
         sort_games_newest_first(&mut games);
-        fetched_this_refresh += received;
+        fetched_this_refresh += raw_received;
 
         if !progress(games.len().min(depth), depth) {
             return Err(super::error::AppError::Cancelled);
@@ -2056,7 +2295,7 @@ where
         if quick_refresh_complete(
             games.len(),
             depth,
-            received,
+            raw_received,
             page_size,
             saw_cached_game,
             fetched_this_refresh,
@@ -2173,16 +2412,25 @@ where
     let mut seen_game_ids = HashSet::new();
     let mut start = 0usize;
 
+    let mut consecutive_empty_pages = 0usize;
     while games.len() < depth {
         let remaining = depth - games.len();
         let page_size = remaining.min(SGP_PAGE_SIZE);
-        let page = sgp.match_history(&key.puuid, start, page_size).await?;
+        let (raw_received, page) = sgp.match_history_page(&key.puuid, start, page_size).await?;
 
-        if page.is_empty() {
+        if raw_received == 0 {
             break;
         }
+        if page.is_empty() {
+            consecutive_empty_pages += 1;
+            if raw_received < page_size || consecutive_empty_pages >= 2 {
+                break;
+            }
+            start += page_size;
+            continue;
+        }
+        consecutive_empty_pages = 0;
 
-        let received = page.len();
         let before = games.len();
         games.extend(unique_games(page, &mut seen_game_ids));
 
@@ -2190,7 +2438,7 @@ where
             return Err(super::error::AppError::Cancelled);
         }
 
-        if games.len() == before || received < page_size {
+        if games.len() == before || raw_received < page_size {
             break;
         }
 
@@ -2202,6 +2450,7 @@ where
 
 fn count_db_cached_games(key: &StatsCacheKey) -> Option<usize> {
     let conn = open_cache_db()?;
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let count: i64 = conn
         .query_row(
             r#"
@@ -2210,7 +2459,7 @@ fn count_db_cached_games(key: &StatsCacheKey) -> Option<usize> {
             WHERE sgp_server_id = ?1
               AND puuid = ?2
             "#,
-            params![&key.sgp_server_id, &key.puuid],
+            params![&key.sgp_server_id, &normalized_puuid],
             |row| row.get(0),
         )
         .ok()?;
@@ -2220,6 +2469,7 @@ fn count_db_cached_games(key: &StatsCacheKey) -> Option<usize> {
 
 pub(crate) fn read_db_cached_games(key: &StatsCacheKey, depth: usize) -> Option<Vec<Game>> {
     let conn = open_cache_db()?;
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let mut stmt = conn
         .prepare(
             r#"
@@ -2238,7 +2488,7 @@ pub(crate) fn read_db_cached_games(key: &StatsCacheKey, depth: usize) -> Option<
 
     let rows = stmt
         .query_map(
-            params![&key.sgp_server_id, &key.puuid, depth as i64],
+            params![&key.sgp_server_id, &normalized_puuid, depth as i64],
             |row| row.get::<_, String>(0),
         )
         .ok()?;
@@ -2251,7 +2501,7 @@ pub(crate) fn read_db_cached_games(key: &StatsCacheKey, depth: usize) -> Option<
 }
 
 pub(crate) fn store_db_cached_games(key: &StatsCacheKey, games: &[Game]) -> CachedGameStoreResult {
-    let Some(conn) = open_cache_db() else {
+    let Some(mut conn) = open_cache_db() else {
         return CachedGameStoreResult {
             hit_cached_player_game: false,
             inserted_new_player_links: 0,
@@ -2259,29 +2509,32 @@ pub(crate) fn store_db_cached_games(key: &StatsCacheKey, games: &[Game]) -> Cach
         };
     };
 
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let mut hit_cached_player_game = false;
     let mut inserted_new_player_links = 0usize;
     let stored_at_ms = unix_time_ms();
 
-    for game in games {
-        if game.game_id == 0 {
-            continue;
-        }
-
-        let existed = db_player_match_exists(&conn, key, game.game_id).unwrap_or(false);
-        if existed {
-            hit_cached_player_game = true;
-        } else {
-            inserted_new_player_links += 1;
-        }
-
-        let Ok(game_json) = serde_json::to_string(game) else {
-            continue;
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return CachedGameStoreResult {
+            hit_cached_player_game: false,
+            inserted_new_player_links: 0,
+            available: count_db_cached_games_with_conn(&conn, key).unwrap_or(0),
         };
+    };
 
-        if conn
-            .execute(
-                r#"
+    let write_res: rusqlite::Result<()> = (|| {
+        let mut exists_stmt = tx.prepare_cached(
+            r#"
+            SELECT 1
+            FROM player_match_index
+            WHERE sgp_server_id = ?1
+              AND puuid = ?2
+              AND game_id = ?3
+            LIMIT 1
+            "#,
+        )?;
+        let mut match_stmt = tx.prepare_cached(
+            r#"
             INSERT INTO match_cache (
                 sgp_server_id,
                 game_id,
@@ -2299,23 +2552,8 @@ pub(crate) fn store_db_cached_games(key: &StatsCacheKey, games: &[Game]) -> Cach
                 stored_at_ms = excluded.stored_at_ms,
                 game_json = excluded.game_json
             "#,
-                params![
-                    &key.sgp_server_id,
-                    game.game_id as i64,
-                    game.game_creation,
-                    game.game_duration,
-                    game.queue_id as i64,
-                    stored_at_ms,
-                    game_json
-                ],
-            )
-            .is_err()
-        {
-            // 容量上限或磁盘错误时，不为未保存的对局创建索引。
-            continue;
-        }
-
-        let _ = conn.execute(
+        )?;
+        let mut index_stmt = tx.prepare_cached(
             r#"
             INSERT INTO player_match_index (
                 sgp_server_id,
@@ -2331,15 +2569,69 @@ pub(crate) fn store_db_cached_games(key: &StatsCacheKey, games: &[Game]) -> Cach
                 queue_id = excluded.queue_id,
                 stored_at_ms = excluded.stored_at_ms
             "#,
-            params![
-                &key.sgp_server_id,
-                &key.puuid,
-                game.game_id as i64,
-                game.game_creation,
-                game.queue_id as i64,
-                stored_at_ms
-            ],
-        );
+        )?;
+
+        for game in games {
+            if game.game_id == 0 {
+                continue;
+            }
+
+            let Ok(game_json) = serde_json::to_string(game) else {
+                continue;
+            };
+
+            let existed = exists_stmt
+                .query_row(
+                    params![&key.sgp_server_id, &normalized_puuid, game.game_id as i64],
+                    |_| Ok(()),
+                )
+                .optional()
+                .unwrap_or(None)
+                .is_some();
+
+            if match_stmt
+                .execute(params![
+                    &key.sgp_server_id,
+                    game.game_id as i64,
+                    game.game_creation,
+                    game.game_duration,
+                    game.queue_id as i64,
+                    stored_at_ms,
+                    game_json
+                ])
+                .is_err()
+            {
+                // 容量上限或磁盘错误时，不为未保存的对局创建索引。
+                continue;
+            }
+
+            if index_stmt
+                .execute(params![
+                    &key.sgp_server_id,
+                    &normalized_puuid,
+                    game.game_id as i64,
+                    game.game_creation,
+                    game.queue_id as i64,
+                    stored_at_ms
+                ])
+                .is_ok()
+            {
+                if existed {
+                    hit_cached_player_game = true;
+                } else {
+                    inserted_new_player_links += 1;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if write_res.is_ok() {
+        let _ = tx.commit();
+    } else {
+        drop(tx);
+        hit_cached_player_game = false;
+        inserted_new_player_links = 0;
     }
 
     CachedGameStoreResult {
@@ -2349,31 +2641,11 @@ pub(crate) fn store_db_cached_games(key: &StatsCacheKey, games: &[Game]) -> Cach
     }
 }
 
-fn db_player_match_exists(
-    conn: &Connection,
-    key: &StatsCacheKey,
-    game_id: u64,
-) -> rusqlite::Result<bool> {
-    conn.query_row(
-        r#"
-        SELECT 1
-        FROM player_match_index
-        WHERE sgp_server_id = ?1
-          AND puuid = ?2
-          AND game_id = ?3
-        LIMIT 1
-        "#,
-        params![&key.sgp_server_id, &key.puuid, game_id as i64],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|value| value.is_some())
-}
-
 fn count_db_cached_games_with_conn(
     conn: &Connection,
     key: &StatsCacheKey,
 ) -> rusqlite::Result<usize> {
+    let normalized_puuid = normalize_puuid(&key.puuid);
     let count: i64 = conn.query_row(
         r#"
         SELECT COUNT(*)
@@ -2381,7 +2653,7 @@ fn count_db_cached_games_with_conn(
         WHERE sgp_server_id = ?1
           AND puuid = ?2
         "#,
-        params![&key.sgp_server_id, &key.puuid],
+        params![&key.sgp_server_id, &normalized_puuid],
         |row| row.get(0),
     )?;
 
@@ -2490,6 +2762,8 @@ where
     let mut start = 0usize;
     let mut fetched_this_refresh = 0usize;
 
+    let mut consecutive_empty_pages = 0usize;
+
     loop {
         if start >= SGP_MAX_WINDOW {
             break;
@@ -2500,20 +2774,28 @@ where
 
         let remaining = depth.min(SGP_MAX_WINDOW).saturating_sub(start).max(1);
         let page_size = remaining.min(SGP_PAGE_SIZE);
-        let page = sgp.match_history(&key.puuid, start, page_size).await?;
+        let (raw_received, page) = sgp.match_history_page(&key.puuid, start, page_size).await?;
 
-        if page.is_empty() {
+        if raw_received == 0 {
             break;
         }
+        if page.is_empty() {
+            consecutive_empty_pages += 1;
+            if raw_received < page_size || consecutive_empty_pages >= 2 {
+                break;
+            }
+            start += page_size;
+            continue;
+        }
+        consecutive_empty_pages = 0;
 
-        let received = page.len();
         let page_games = unique_games(page, &mut seen_game_ids);
         if page_games.is_empty() {
             break;
         }
 
         let result = store_db_cached_games(key, &page_games);
-        fetched_this_refresh += page_games.len();
+        fetched_this_refresh += raw_received;
         if !progress(result.available.min(depth), depth) {
             return Err(super::error::AppError::Cancelled);
         }
@@ -2525,7 +2807,7 @@ where
             break;
         }
 
-        if received < page_size {
+        if raw_received < page_size {
             break;
         }
 
@@ -2543,6 +2825,7 @@ fn unique_games(games: Vec<Game>, seen_game_ids: &mut HashSet<u64>) -> Vec<Game>
 }
 
 pub(crate) fn analyze_games(summoner: SummonerInfo, depth: usize, games: Vec<Game>) -> PlayerStatsResponse {
+    let raw_total = games.len();
     let mut recent_games = Vec::new();
     let mut champion_map: HashMap<u32, ChampionAccumulator> = HashMap::new();
 
@@ -2578,20 +2861,20 @@ pub(crate) fn analyze_games(summoner: SummonerInfo, depth: usize, games: Vec<Gam
             });
         entry.games += 1;
         entry.wins += usize::from(participant.stats.win);
-        entry.kills += participant.stats.kills;
-        entry.deaths += participant.stats.deaths;
-        entry.assists += participant.stats.assists;
+        entry.kills += participant.stats.kills as u64;
+        entry.deaths += participant.stats.deaths as u64;
+        entry.assists += participant.stats.assists as u64;
         entry.damage_to_champions += participant.stats.total_damage_dealt_to_champions as u64;
         entry.cs += cs as u64;
         entry.gold_earned += participant.stats.gold_earned as u64;
-        entry.team_damage_to_champions += team_totals.damage_to_champions as u64;
-        entry.team_gold_earned += team_totals.gold_earned as u64;
+        entry.team_damage_to_champions += team_totals.damage_to_champions;
+        entry.team_gold_earned += team_totals.gold_earned;
         entry.damage_self_mitigated += participant.stats.damage_self_mitigated as u64;
         entry.total_damage_taken += participant.stats.total_damage_taken as u64;
-        entry.team_damage_self_mitigated += team_totals.damage_self_mitigated as u64;
-        entry.team_total_damage_taken += team_totals.total_damage_taken as u64;
+        entry.team_damage_self_mitigated += team_totals.damage_self_mitigated;
+        entry.team_total_damage_taken += team_totals.total_damage_taken;
         entry.total_heal += participant.stats.total_heal as u64;
-        entry.team_total_heal += team_totals.total_heal as u64;
+        entry.team_total_heal += team_totals.total_heal;
         entry.last_played_at = entry.last_played_at.max(game.game_creation);
 
         let mut recent_game = participant_to_recent_game(&game, participant);
@@ -2624,12 +2907,13 @@ pub(crate) fn analyze_games(summoner: SummonerInfo, depth: usize, games: Vec<Gam
         summoner,
         depth_requested: depth,
         depth_loaded: total,
+        raw_depth_loaded: Some(raw_total),
         summary: PlayerSummary {
             games: total,
             wins,
             losses,
             win_rate: ratio(wins, total),
-            average_kda: calc_kda(kills as u32, deaths as u32, assists as u32),
+            average_kda: calc_kda(kills, deaths, assists),
             average_kills: average(kills, total),
             average_deaths: average(deaths, total),
             average_assists: average(assists, total),
@@ -2778,12 +3062,13 @@ async fn enrich_match_detail_premades(
         let sgp_server_id = sgp_server_id.clone();
 
         async move {
-            let stats = load_player_stats(
+            let stats = load_transient_player_stats_with_progress(
                 &lcu,
                 auth.as_ref(),
                 sgp_server_id.as_deref(),
                 summoner,
                 DETAIL_PREMADE_HISTORY_DEPTH,
+                |_, _| true,
             )
             .await
             .ok();
@@ -2869,7 +3154,12 @@ fn detail_premade_history_matches(
     target_queue_id: u32,
     target_game_mode: &str,
 ) -> bool {
-    if game.game_duration < MIN_VALID_GAME_DURATION_SECONDS {
+    let min_duration = if is_hex_aram_game(game) {
+        MIN_VALID_HEX_ARAM_DURATION_SECONDS
+    } else {
+        MIN_VALID_GAME_DURATION_SECONDS
+    };
+    if game.game_duration < min_duration {
         return false;
     }
 
@@ -2915,9 +3205,9 @@ fn participant_to_recent_game(game: &Game, participant: &Participant) -> RecentG
         .count() as u32;
     let accolades = game_accolades_for_participant(game, participant, &team_totals);
     let kda = calc_kda(
-        participant.stats.kills,
-        participant.stats.deaths,
-        participant.stats.assists,
+        participant.stats.kills as u64,
+        participant.stats.deaths as u64,
+        participant.stats.assists as u64,
     );
 
     RecentGame {
@@ -2964,10 +3254,10 @@ fn participant_to_recent_game(game: &Game, participant: &Participant) -> RecentG
         kills: participant.stats.kills,
         deaths: participant.stats.deaths,
         assists: participant.stats.assists,
-        team_kills: team_totals.kills,
-        team_deaths: team_totals.deaths,
-        game_kills: game_totals.kills,
-        game_deaths: game_totals.deaths,
+        team_kills: clamp_u64_to_u32(team_totals.kills),
+        team_deaths: clamp_u64_to_u32(team_totals.deaths),
+        game_kills: clamp_u64_to_u32(game_totals.kills),
+        game_deaths: clamp_u64_to_u32(game_totals.deaths),
         team_tower_kills: tower_kills_for_team(game, participant.team_id),
         game_tower_kills: game_tower_kills(game),
         loser_first_tower_time_seconds: loser_first_tower_time_seconds(game),
@@ -2995,22 +3285,26 @@ fn participant_to_recent_game(game: &Game, participant: &Participant) -> RecentG
         cs,
         gold_earned: participant.stats.gold_earned,
         damage_to_champions: participant.stats.total_damage_dealt_to_champions,
-        team_damage_to_champions: team_totals.damage_to_champions,
-        game_damage_to_champions: game_totals.damage_to_champions,
+        team_damage_to_champions: clamp_u64_to_u32(team_totals.damage_to_champions),
+        game_damage_to_champions: clamp_u64_to_u32(game_totals.damage_to_champions),
         damage_self_mitigated: participant.stats.damage_self_mitigated,
         total_damage_taken: participant.stats.total_damage_taken,
-        team_damage_self_mitigated: team_totals.damage_self_mitigated,
-        team_total_damage_taken: team_totals.total_damage_taken,
+        team_damage_self_mitigated: clamp_u64_to_u32(team_totals.damage_self_mitigated),
+        team_total_damage_taken: clamp_u64_to_u32(team_totals.total_damage_taken),
         total_heal: participant.stats.total_heal,
         total_heals_on_teammates: participant.stats.total_heals_on_teammates,
         total_damage_shielded_on_teammates: participant.stats.total_damage_shielded_on_teammates,
-        team_total_heal: team_totals.total_heal,
-        team_gold_earned: team_totals.gold_earned,
-        game_gold_earned: game_totals.gold_earned,
+        team_total_heal: clamp_u64_to_u32(team_totals.total_heal),
+        team_gold_earned: clamp_u64_to_u32(team_totals.gold_earned),
+        game_gold_earned: clamp_u64_to_u32(game_totals.gold_earned),
         enemy_champion_immobilizations: participant.stats.enemy_champion_immobilizations,
-        team_enemy_champion_immobilizations: team_totals.enemy_champion_immobilizations,
+        team_enemy_champion_immobilizations: clamp_u64_to_u32(
+            team_totals.enemy_champion_immobilizations,
+        ),
         immobilize_and_kill_with_ally: participant.stats.immobilize_and_kill_with_ally,
-        team_immobilize_and_kill_with_ally: team_totals.immobilize_and_kill_with_ally,
+        team_immobilize_and_kill_with_ally: clamp_u64_to_u32(
+            team_totals.immobilize_and_kill_with_ally,
+        ),
         time_ccing_others: participant.stats.time_ccing_others,
         magic_damage_dealt_to_champions: participant.stats.magic_damage_dealt_to_champions,
         physical_damage_dealt_to_champions: participant.stats.physical_damage_dealt_to_champions,
@@ -3050,6 +3344,8 @@ fn match_participant_records(game: &Game, owner_puuid: &str) -> Vec<RecentGamePa
             let identity = identity_for_participant(game, participant.participant_id);
             let mut record = participant_to_recent_game(game, participant);
             record.match_participants.clear();
+            record.ally_players.clear();
+            record.enemy_players.clear();
             RecentGameParticipantRecord {
                 participant_id: participant.participant_id,
                 puuid: identity.puuid.clone(),
@@ -3292,7 +3588,7 @@ async fn load_stats_until_solo_sample(
             .filter(|game| is_player_elo_sample_game(game))
             .take(PLAYER_ELO_SAMPLE_TARGET)
             .count();
-        let no_more_games = stats.depth_loaded < depth;
+        let no_more_games = stats.raw_depth_loaded.unwrap_or(stats.depth_loaded) < depth;
 
         if solo_games >= PLAYER_ELO_SAMPLE_TARGET || no_more_games || depth >= PLAYER_ELO_MAX_DEPTH
         {
@@ -3312,7 +3608,7 @@ fn elo_participant_key(player: &MatchDetailPlayer) -> String {
 }
 
 fn is_solo_game(game: &RecentGame) -> bool {
-    (game.premade_teammate_puuids.len()) == 0
+    game.premade_teammate_puuids.is_empty()
 }
 
 fn is_player_elo_sample_game(game: &RecentGame) -> bool {
@@ -3406,10 +3702,7 @@ fn lzyumi_area_from_id(area_id: u32) -> Option<EloArea> {
     LZYUMI_SUPPORTED_AREAS
         .iter()
         .find(|(id, _)| *id == area_id)
-        .map(|(id, name)| EloArea {
-            id: *id,
-            name: *name,
-        })
+        .map(|&(id, name)| EloArea { id, name })
 }
 
 fn lzyumi_area_cache_key(
@@ -3589,7 +3882,7 @@ async fn fetch_external_aram_elo_with_options(
         return Ok(cached);
     }
 
-    let http = build_external_elo_http_client(options.http_timeout)?;
+    let http = shared_external_elo_http_client()?;
     let area_id = area.id.to_string();
     let mut parsed = None;
 
@@ -3610,6 +3903,7 @@ async fn fetch_external_aram_elo_with_options(
         ];
         let info_text = http
             .get("https://a.lzyumi.top/lzyumi/lol/info")
+            .timeout(options.http_timeout)
             .query(&info_params)
             .send()
             .await?
@@ -3618,7 +3912,7 @@ async fn fetch_external_aram_elo_with_options(
         let mut info = parse_external_json::<LzyumiInfoResponse>(&info_text, "外部 ELO info 响应")?;
         if info.battle_info.is_none() && options.allow_powershell_fallback {
             let fallback_text =
-                fetch_external_info_text_via_powershell(area, normalized_id.as_str())?;
+                fetch_external_info_text_via_powershell(area, normalized_id.as_str()).await?;
             info = parse_external_json::<LzyumiInfoResponse>(
                 &fallback_text,
                 "外部 ELO info 回退响应",
@@ -3662,6 +3956,7 @@ async fn fetch_external_aram_elo_with_options(
         ];
         let elo_text = http
             .get("https://a.lzyumi.top/lzyumi/lol/info/getRankEloInfo")
+            .timeout(options.http_timeout)
             .query(&elo_params)
             .send()
             .await?
@@ -3675,8 +3970,12 @@ async fn fetch_external_aram_elo_with_options(
             .map(|data| data.data_rank_elo_num.trim().to_string())
             .unwrap_or_default();
         if elo_text_value.is_empty() && options.allow_powershell_fallback {
-            let fallback_text =
-                fetch_external_rank_text_via_powershell(battle_info.open_id.as_str(), area.id, 5)?;
+            let fallback_text = fetch_external_rank_text_via_powershell(
+                battle_info.open_id.as_str(),
+                area.id,
+                5,
+            )
+            .await?;
             elo_response =
                 parse_external_json::<LzyumiEloResponse>(&fallback_text, "外部 ELO rank 回退响应")?;
             elo_text_value = elo_response
@@ -3708,9 +4007,7 @@ async fn fetch_external_aram_elo_with_options(
 
 fn get_cached_external_elo(cache_key: &str) -> Option<Option<f64>> {
     let mut cache = EXTERNAL_ELO_CACHE.lock().ok()?;
-    let Some(entry) = cache.get(cache_key) else {
-        return None;
-    };
+    let entry = cache.get(cache_key)?;
 
     if entry.stored_at.elapsed() <= entry.ttl {
         return Some(entry.elo);
@@ -3722,6 +4019,17 @@ fn get_cached_external_elo(cache_key: &str) -> Option<Option<f64>> {
 
 fn store_cached_external_elo(cache_key: String, elo: Option<f64>) {
     if let Ok(mut cache) = EXTERNAL_ELO_CACHE.lock() {
+        cache.retain(|_, entry| entry.stored_at.elapsed() <= entry.ttl);
+        while cache.len() >= EXTERNAL_ELO_CACHE_MAX_ENTRIES && !cache.contains_key(&cache_key) {
+            let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.stored_at)
+                .map(|(entry_key, _)| entry_key.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest_key);
+        }
         cache.insert(
             cache_key,
             ExternalEloCacheEntry {
@@ -3737,55 +4045,11 @@ fn store_cached_external_elo(cache_key: String, elo: Option<f64>) {
     }
 }
 
-fn build_external_elo_http_client(timeout: Duration) -> AppResult<reqwest::Client> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::USER_AGENT,
-        reqwest::header::HeaderValue::from_static(EXTERNAL_ELO_USER_AGENT),
-    );
-    headers.insert(
-        reqwest::header::REFERER,
-        reqwest::header::HeaderValue::from_static(EXTERNAL_ELO_REFERER),
-    );
-    headers.insert(
-        reqwest::header::ACCEPT,
-        reqwest::header::HeaderValue::from_static("application/json, text/plain, */*"),
-    );
-    headers.insert(
-        reqwest::header::ACCEPT_LANGUAGE,
-        reqwest::header::HeaderValue::from_static("zh-CN,zh;q=0.9"),
-    );
-    headers.insert(
-        reqwest::header::CACHE_CONTROL,
-        reqwest::header::HeaderValue::from_static("no-cache"),
-    );
-    headers.insert(
-        reqwest::header::PRAGMA,
-        reqwest::header::HeaderValue::from_static("no-cache"),
-    );
-    headers.insert(
-        reqwest::header::HeaderName::from_static("x-requested-with"),
-        reqwest::header::HeaderValue::from_static("XMLHttpRequest"),
-    );
-    headers.insert(
-        reqwest::header::HeaderName::from_static("sec-fetch-site"),
-        reqwest::header::HeaderValue::from_static("same-origin"),
-    );
-    headers.insert(
-        reqwest::header::HeaderName::from_static("sec-fetch-mode"),
-        reqwest::header::HeaderValue::from_static("cors"),
-    );
-    headers.insert(
-        reqwest::header::HeaderName::from_static("sec-fetch-dest"),
-        reqwest::header::HeaderValue::from_static("empty"),
-    );
-
-    Ok(reqwest::Client::builder()
-        .use_rustls_tls()
-        .default_headers(headers)
-        .timeout(timeout)
-        .connect_timeout(timeout)
-        .build()?)
+fn shared_external_elo_http_client() -> AppResult<reqwest::Client> {
+    EXTERNAL_ELO_HTTP_CLIENT
+        .as_ref()
+        .cloned()
+        .map_err(|error| AppError::SgpUnavailable(format!("初始化外部 ELO HTTP 客户端失败：{error}")))
 }
 
 fn external_elo_request_nonce() -> String {
@@ -3804,50 +4068,91 @@ where
         .map_err(|error| AppError::InvalidInput(format!("{context} 解析失败：{error}")))
 }
 
-fn fetch_external_info_text_via_powershell(
+const LZYUMI_INFO_POWERSHELL_SCRIPT: &str = r#"$nickname=$env:LOL_STATS_NICKNAME;$areaId=$env:LOL_STATS_AREA_ID;$areaName=$env:LOL_STATS_AREA_NAME;$sign=$env:LOL_STATS_SIGN;$signStr=$env:LOL_STATS_SIGN_STR;$nonce=$env:LOL_STATS_NONCE;$query="nickname=$([uri]::EscapeDataString($nickname))&allCount=10&areaId=$([uri]::EscapeDataString($areaId))&areaName=$([uri]::EscapeDataString($areaName))&seleMe=1&filter=5&openId=&lzyumiSign=$([uri]::EscapeDataString($sign))&signStr=$([uri]::EscapeDataString($signStr))&_t=$([uri]::EscapeDataString($nonce))";$headers=@{'User-Agent'=$env:LOL_STATS_UA;'Referer'=$env:LOL_STATS_REFERER;'Accept'='application/json, text/plain, */*';'Accept-Language'='zh-CN,zh;q=0.9';'Pragma'='no-cache';'Cache-Control'='no-cache';'Sec-Fetch-Site'='same-origin';'Sec-Fetch-Mode'='cors';'Sec-Fetch-Dest'='empty';'X-Requested-With'='XMLHttpRequest'};$url='https://a.lzyumi.top/lzyumi/lol/info?'+$query;(Invoke-WebRequest -Uri $url -Headers $headers -TimeoutSec 10 -UseBasicParsing).Content"#;
+
+const LZYUMI_RANK_POWERSHELL_SCRIPT: &str = r#"$openId=$env:LOL_STATS_OPEN_ID;$areaId=$env:LOL_STATS_AREA_ID;$filter=$env:LOL_STATS_FILTER;$sign=$env:LOL_STATS_SIGN;$signStr=$env:LOL_STATS_SIGN_STR;$nonce=$env:LOL_STATS_NONCE;$query="openId=$([uri]::EscapeDataString($openId))&areaId=$([uri]::EscapeDataString($areaId))&lzyumiSign=$([uri]::EscapeDataString($sign))&signStr=$([uri]::EscapeDataString($signStr))&filter=$([uri]::EscapeDataString($filter))&_t=$([uri]::EscapeDataString($nonce))";$headers=@{'User-Agent'=$env:LOL_STATS_UA;'Referer'=$env:LOL_STATS_REFERER;'Accept'='application/json, text/plain, */*';'Accept-Language'='zh-CN,zh;q=0.9';'Pragma'='no-cache';'Cache-Control'='no-cache';'Sec-Fetch-Site'='same-origin';'Sec-Fetch-Mode'='cors';'Sec-Fetch-Dest'='empty';'X-Requested-With'='XMLHttpRequest'};$url='https://a.lzyumi.top/lzyumi/lol/info/getRankEloInfo?'+$query;(Invoke-WebRequest -Uri $url -Headers $headers -TimeoutSec 10 -UseBasicParsing).Content"#;
+
+async fn fetch_external_info_text_via_powershell(
     area: &EloArea,
     normalized_id: &str,
 ) -> AppResult<String> {
-    let nickname = normalized_id.replace('\'', "''");
-    let area_name = area.name.replace('\'', "''");
-    let script = format!(
-        "$nickname='{nickname}';$areaId='{area_id}';$areaName='{area_name}';$date=Get-Date;$m=$date.Month.ToString();$d=$date.Day.ToString();$h=$date.Hour.ToString();$mi=$date.Minute.ToString();$s=$date.Second.ToString();$signSource=('dld{{0:d2}}o{{1:d2}}u{{2:d2}}d{{3:d2}}o{{4:d2}}dld' -f $date.Month,$date.Day,$date.Hour,$date.Minute,$date.Second);$md5=[System.Security.Cryptography.MD5]::Create();$bytes=[Text.Encoding]::UTF8.GetBytes($signSource);$hash=-join ($md5.ComputeHash($bytes) | ForEach-Object {{ $_.ToString('x2') }});$signStr=\"$m$d$h$mi$s$($m.Length*3)$($d.Length*3)$($h.Length*3)$($mi.Length*3)$($s.Length*3)\";$query=\"nickname=$([uri]::EscapeDataString($nickname))&allCount=10&areaId=$areaId&areaName=$([uri]::EscapeDataString($areaName))&seleMe=1&filter=5&openId=&lzyumiSign=$hash&signStr=$signStr\";$headers=@{{ 'User-Agent'='{user_agent}'; 'Referer'='{referer}'; 'Accept'='application/json, text/plain, */*'; 'Accept-Language'='zh-CN,zh;q=0.9'; 'Pragma'='no-cache'; 'Cache-Control'='no-cache'; 'Sec-Fetch-Site'='same-origin'; 'Sec-Fetch-Mode'='cors'; 'Sec-Fetch-Dest'='empty'; 'X-Requested-With'='XMLHttpRequest' }};$url='https://a.lzyumi.top/lzyumi/lol/info?'+$query;(Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing).Content",
-        nickname = nickname,
-        area_id = area.id,
-        area_name = area_name,
-        user_agent = EXTERNAL_ELO_USER_AGENT,
-        referer = EXTERNAL_ELO_REFERER,
-    );
-    run_powershell_script(&script)
+    let (sign, sign_str) = lzyumi_sign_components();
+    let nonce = external_elo_request_nonce();
+    let envs = vec![
+        ("LOL_STATS_NICKNAME", normalized_id.to_string()),
+        ("LOL_STATS_AREA_ID", area.id.to_string()),
+        ("LOL_STATS_AREA_NAME", area.name.to_string()),
+        ("LOL_STATS_SIGN", sign),
+        ("LOL_STATS_SIGN_STR", sign_str),
+        ("LOL_STATS_NONCE", nonce),
+        ("LOL_STATS_UA", EXTERNAL_ELO_USER_AGENT.to_string()),
+        ("LOL_STATS_REFERER", EXTERNAL_ELO_REFERER.to_string()),
+    ];
+    tokio::task::spawn_blocking(move || run_powershell_script(LZYUMI_INFO_POWERSHELL_SCRIPT, envs))
+        .await
+        .map_err(|error| AppError::InvalidInput(format!("外部 ELO 回退任务失败：{error}")))?
 }
 
-fn fetch_external_rank_text_via_powershell(
+async fn fetch_external_rank_text_via_powershell(
     open_id: &str,
     area_id: u32,
     filter: u32,
 ) -> AppResult<String> {
-    let open_id = open_id.replace('\'', "''");
-    let script = format!(
-        "$openId='{open_id}';$areaId='{area_id}';$filter='{filter}';$date=Get-Date;$m=$date.Month.ToString();$d=$date.Day.ToString();$h=$date.Hour.ToString();$mi=$date.Minute.ToString();$s=$date.Second.ToString();$signSource=('dld{{0:d2}}o{{1:d2}}u{{2:d2}}d{{3:d2}}o{{4:d2}}dld' -f $date.Month,$date.Day,$date.Hour,$date.Minute,$date.Second);$md5=[System.Security.Cryptography.MD5]::Create();$bytes=[Text.Encoding]::UTF8.GetBytes($signSource);$hash=-join ($md5.ComputeHash($bytes) | ForEach-Object {{ $_.ToString('x2') }});$signStr=\"$m$d$h$mi$s$($m.Length*3)$($d.Length*3)$($h.Length*3)$($mi.Length*3)$($s.Length*3)\";$query=\"openId=$([uri]::EscapeDataString($openId))&areaId=$areaId&lzyumiSign=$hash&signStr=$signStr&filter=$filter\";$headers=@{{ 'User-Agent'='{user_agent}'; 'Referer'='{referer}'; 'Accept'='application/json, text/plain, */*'; 'Accept-Language'='zh-CN,zh;q=0.9'; 'Pragma'='no-cache'; 'Cache-Control'='no-cache'; 'Sec-Fetch-Site'='same-origin'; 'Sec-Fetch-Mode'='cors'; 'Sec-Fetch-Dest'='empty'; 'X-Requested-With'='XMLHttpRequest' }};$url='https://a.lzyumi.top/lzyumi/lol/info/getRankEloInfo?'+$query;(Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing).Content",
-        open_id = open_id,
-        area_id = area_id,
-        filter = filter,
-        user_agent = EXTERNAL_ELO_USER_AGENT,
-        referer = EXTERNAL_ELO_REFERER,
-    );
-    run_powershell_script(&script)
+    let (sign, sign_str) = lzyumi_sign_components();
+    let nonce = external_elo_request_nonce();
+    let envs = vec![
+        ("LOL_STATS_OPEN_ID", open_id.to_string()),
+        ("LOL_STATS_AREA_ID", area_id.to_string()),
+        ("LOL_STATS_FILTER", filter.to_string()),
+        ("LOL_STATS_SIGN", sign),
+        ("LOL_STATS_SIGN_STR", sign_str),
+        ("LOL_STATS_NONCE", nonce),
+        ("LOL_STATS_UA", EXTERNAL_ELO_USER_AGENT.to_string()),
+        ("LOL_STATS_REFERER", EXTERNAL_ELO_REFERER.to_string()),
+    ];
+    tokio::task::spawn_blocking(move || run_powershell_script(LZYUMI_RANK_POWERSHELL_SCRIPT, envs))
+        .await
+        .map_err(|error| AppError::InvalidInput(format!("外部 ELO 回退任务失败：{error}")))?
 }
 
-fn run_powershell_script(script: &str) -> AppResult<String> {
-    let output = Command::new("powershell")
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ])
-        .output()?;
+fn powershell_executable_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let candidate = system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell")
+}
+
+fn run_powershell_script(script: &str, envs: Vec<(&'static str, String)>) -> AppResult<String> {
+    let mut command = Command::new(powershell_executable_path());
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+    ]);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = command.output()?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -3993,7 +4298,7 @@ fn is_real_puuid(puuid: &str) -> bool {
     !puuid.trim().is_empty() && puuid != "00000000-0000-0000-0000-000000000000"
 }
 
-fn normalize_puuid(puuid: &str) -> String {
+pub(crate) fn normalize_puuid(puuid: &str) -> String {
     puuid.trim().to_ascii_lowercase()
 }
 
@@ -4031,9 +4336,9 @@ fn champion_accumulator_to_stat(c: ChampionAccumulator, total_games: usize) -> C
         win_rate: ratio(c.wins, c.games),
         pick_rate: ratio(c.games, total_games),
         average_kda: calc_kda(c.kills, c.deaths, c.assists),
-        average_kills: average(c.kills as u64, c.games),
-        average_deaths: average(c.deaths as u64, c.games),
-        average_assists: average(c.assists as u64, c.games),
+        average_kills: average(c.kills, c.games),
+        average_deaths: average(c.deaths, c.games),
+        average_assists: average(c.assists, c.games),
         average_damage_to_champions: average(c.damage_to_champions, c.games),
         average_cs: average(c.cs, c.games),
         damage_share,
@@ -4074,15 +4379,17 @@ fn team_totals_for_participant(game: &Game, participant: &Participant) -> TeamTo
         .iter()
         .filter(|candidate| same_stat_team(game, participant, candidate))
         .fold(TeamTotals::default(), |mut totals, candidate| {
-            totals.damage_to_champions += candidate.stats.total_damage_dealt_to_champions;
-            totals.gold_earned += candidate.stats.gold_earned;
-            totals.damage_self_mitigated += candidate.stats.damage_self_mitigated;
-            totals.total_damage_taken += candidate.stats.total_damage_taken;
-            totals.total_heal += candidate.stats.total_heal;
-            totals.enemy_champion_immobilizations += candidate.stats.enemy_champion_immobilizations;
-            totals.immobilize_and_kill_with_ally += candidate.stats.immobilize_and_kill_with_ally;
-            totals.kills += candidate.stats.kills;
-            totals.deaths += candidate.stats.deaths;
+            totals.damage_to_champions += candidate.stats.total_damage_dealt_to_champions as u64;
+            totals.gold_earned += candidate.stats.gold_earned as u64;
+            totals.damage_self_mitigated += candidate.stats.damage_self_mitigated as u64;
+            totals.total_damage_taken += candidate.stats.total_damage_taken as u64;
+            totals.total_heal += candidate.stats.total_heal as u64;
+            totals.enemy_champion_immobilizations +=
+                candidate.stats.enemy_champion_immobilizations as u64;
+            totals.immobilize_and_kill_with_ally +=
+                candidate.stats.immobilize_and_kill_with_ally as u64;
+            totals.kills += candidate.stats.kills as u64;
+            totals.deaths += candidate.stats.deaths as u64;
             totals
         })
 }
@@ -4091,18 +4398,23 @@ fn game_totals(game: &Game) -> TeamTotals {
     game.participants
         .iter()
         .fold(TeamTotals::default(), |mut totals, participant| {
-            totals.damage_to_champions += participant.stats.total_damage_dealt_to_champions;
-            totals.gold_earned += participant.stats.gold_earned;
-            totals.damage_self_mitigated += participant.stats.damage_self_mitigated;
-            totals.total_damage_taken += participant.stats.total_damage_taken;
-            totals.total_heal += participant.stats.total_heal;
+            totals.damage_to_champions += participant.stats.total_damage_dealt_to_champions as u64;
+            totals.gold_earned += participant.stats.gold_earned as u64;
+            totals.damage_self_mitigated += participant.stats.damage_self_mitigated as u64;
+            totals.total_damage_taken += participant.stats.total_damage_taken as u64;
+            totals.total_heal += participant.stats.total_heal as u64;
             totals.enemy_champion_immobilizations +=
-                participant.stats.enemy_champion_immobilizations;
-            totals.immobilize_and_kill_with_ally += participant.stats.immobilize_and_kill_with_ally;
-            totals.kills += participant.stats.kills;
-            totals.deaths += participant.stats.deaths;
+                participant.stats.enemy_champion_immobilizations as u64;
+            totals.immobilize_and_kill_with_ally +=
+                participant.stats.immobilize_and_kill_with_ally as u64;
+            totals.kills += participant.stats.kills as u64;
+            totals.deaths += participant.stats.deaths as u64;
             totals
         })
+}
+
+fn clamp_u64_to_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 fn tower_kills_for_team(game: &Game, team_id: u32) -> u32 {
@@ -4243,8 +4555,8 @@ fn should_group_by_subteam(game: &Game) -> bool {
         || matches!(game.queue_id, 1700 | 1710 | 1711 | 1712 | 2400)
 }
 
-fn calc_kda(kills: u32, deaths: u32, assists: u32) -> f64 {
-    round2((kills + assists) as f64 / deaths.max(1) as f64)
+fn calc_kda(kills: u64, deaths: u64, assists: u64) -> f64 {
+    round2((kills.saturating_add(assists)) as f64 / deaths.max(1) as f64)
 }
 
 fn average(total: u64, count: usize) -> f64 {
@@ -4843,8 +5155,7 @@ mod tests {
         let summoner = lcu.current_summoner().await.expect("应能读取当前召唤师");
         let sgp_server_id = resolve_sgp_server_id(&auth, None);
         let area = lzyumi_area_for_sgp_server(&sgp_server_id).expect("当前大区应支持外部 ELO");
-        let http = build_external_elo_http_client(PLAYER_ELO_OWNER_HTTP_TIMEOUT)
-            .expect("应能创建 HTTP client");
+        let http = shared_external_elo_http_client().expect("应能创建 HTTP client");
         let (sign, sign_str) = lzyumi_sign_components();
         let area_id = area.id.to_string();
         let normalized_id = normalized_riot_id_with_fallback(
@@ -4903,16 +5214,151 @@ mod tests {
         println!("elo payload => {}", elo_text);
     }
 
-    #[test]
+    #[tokio::test]
     #[ignore = "手动触发：打印 PowerShell 回退请求的原始返回"]
-    fn manual_dump_external_elo_powershell_payloads() {
+    async fn manual_dump_external_elo_powershell_payloads() {
         let area = EloArea {
             id: 14,
             name: "黑色玫瑰",
         };
         let info_text = fetch_external_info_text_via_powershell(&area, "离于爱者无忧无怖#53258")
+            .await
             .expect("PowerShell info 请求应成功");
 
         println!("powershell info payload => {}", info_text);
+    }
+
+    #[test]
+    fn migrate_puuids_to_lowercase_merges_mixed_case_rows_without_conflict() {
+        let conn = Connection::open_in_memory().expect("应能打开内存 SQLite");
+        initialize_cache_schema(&conn).expect("应能初始化缓存 schema");
+        conn.execute(
+            "DELETE FROM cache_meta WHERE key = 'puuid_lowercase_migrated'",
+            [],
+        )
+        .expect("应能重置迁移标记");
+
+        conn.execute(
+            "INSERT INTO local_profiles (sgp_server_id, puuid, game_name, tag_line, display_name, profile_icon_id, summoner_level, is_self, last_seen_ms, summoner_json)
+             VALUES ('TENCENT_HN1', 'puuid-abc', 'LowerName', '1111', 'LowerName#1111', 10, 100, 0, 1000, '{}')",
+            [],
+        )
+        .expect("应能插入小写档案");
+        conn.execute(
+            "INSERT INTO local_profiles (sgp_server_id, puuid, game_name, tag_line, display_name, profile_icon_id, summoner_level, is_self, last_seen_ms, summoner_json)
+             VALUES ('TENCENT_HN1', 'PUUID-ABC', 'UpperName', '2222', 'UpperName#2222', 20, 200, 1, 2000, '{}')",
+            [],
+        )
+        .expect("应能插入大写档案");
+
+        conn.execute(
+            "INSERT INTO player_match_index (sgp_server_id, puuid, game_id, game_creation, queue_id, stored_at_ms)
+             VALUES ('TENCENT_HN1', 'puuid-abc', 1001, 100, 2400, 1000)",
+            [],
+        )
+        .expect("应能插入小写对局索引");
+        conn.execute(
+            "INSERT INTO player_match_index (sgp_server_id, puuid, game_id, game_creation, queue_id, stored_at_ms)
+             VALUES ('TENCENT_HN1', 'PUUID-ABC', 1001, 100, 2400, 2000)",
+            [],
+        )
+        .expect("应能插入冲突大写对局索引");
+        conn.execute(
+            "INSERT INTO player_match_index (sgp_server_id, puuid, game_id, game_creation, queue_id, stored_at_ms)
+             VALUES ('TENCENT_HN1', 'PUUID-ABC', 1002, 200, 2400, 2000)",
+            [],
+        )
+        .expect("应能插入独有大写对局索引");
+
+        migrate_puuids_to_lowercase(&conn).expect("大小写 PUUID 迁移不应冲突");
+
+        let (profile_count, is_self, last_seen_ms): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(is_self), MAX(last_seen_ms) FROM local_profiles WHERE sgp_server_id = 'TENCENT_HN1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("应能查询合并后的档案");
+        assert_eq!(profile_count, 1);
+        assert_eq!(is_self, 1);
+        assert_eq!(last_seen_ms, 2000);
+
+        let match_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM player_match_index WHERE sgp_server_id = 'TENCENT_HN1' AND puuid = 'puuid-abc'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("应能查询合并后的对局索引");
+        assert_eq!(match_count, 2);
+
+        let migrated_flag: i64 = conn
+            .query_row(
+                "SELECT value FROM cache_meta WHERE key = 'puuid_lowercase_migrated'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("应写入迁移完成标记");
+        assert_eq!(migrated_flag, 1);
+    }
+
+    #[test]
+    fn analyze_games_tracks_raw_depth_loaded_separately_from_filtered_depth() {
+        let summoner = SummonerInfo {
+            puuid: "test-puuid".to_string(),
+            ..Default::default()
+        };
+        let valid_game = Game {
+            game_id: 101,
+            queue_id: 2400,
+            game_mode: "STRAWBERRY".to_string(),
+            game_duration: 600,
+            participants: vec![Participant {
+                participant_id: 1,
+                team_id: 100,
+                champion_id: 266,
+                ..Default::default()
+            }],
+            participant_identities: vec![crate::services::models::ParticipantIdentity {
+                participant_id: 1,
+                player: crate::services::models::IdentityPlayer {
+                    puuid: "test-puuid".to_string(),
+                    ..Default::default()
+                },
+            }],
+            ..Default::default()
+        };
+        let short_remake = Game {
+            game_id: 102,
+            queue_id: 2400,
+            game_mode: "STRAWBERRY".to_string(),
+            game_duration: 60,
+            ..valid_game.clone()
+        };
+
+        let response = analyze_games(summoner, 20, vec![valid_game, short_remake]);
+        assert_eq!(response.depth_loaded, 1);
+        assert_eq!(response.raw_depth_loaded, Some(2));
+    }
+
+    #[test]
+    fn detail_premade_history_matches_allows_short_hex_aram_but_not_short_normal_aram() {
+        let mut hex_game = sample_recent_game(1, 266);
+        hex_game.queue_id = 2400;
+        hex_game.game_mode = "STRAWBERRY".to_string();
+        hex_game.game_duration = 240;
+        assert!(detail_premade_history_matches(&hex_game, 2400, "STRAWBERRY"));
+
+        hex_game.game_duration = 120;
+        assert!(!detail_premade_history_matches(&hex_game, 2400, "STRAWBERRY"));
+
+        let mut normal_aram = sample_recent_game(2, 266);
+        normal_aram.queue_id = 450;
+        normal_aram.game_mode = "ARAM".to_string();
+        normal_aram.game_duration = 479;
+        assert!(!detail_premade_history_matches(&normal_aram, 450, "ARAM"));
+
+        normal_aram.game_duration = 480;
+        assert!(detail_premade_history_matches(&normal_aram, 450, "ARAM"));
     }
 }

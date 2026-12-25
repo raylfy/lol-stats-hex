@@ -427,6 +427,8 @@ pub struct PlayerStatsResponse {
     pub summoner: SummonerInfo,
     pub depth_requested: usize,
     pub depth_loaded: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_depth_loaded: Option<usize>,
     pub summary: PlayerSummary,
     pub champion_stats: Vec<ChampionStat>,
     pub recent_games: Vec<RecentGame>,
